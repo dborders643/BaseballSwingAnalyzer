@@ -173,6 +173,10 @@ footer { color: var(--ink-2); font-size: 12px; margin-top: 28px; }
 "use strict";
 const D = JSON.parse(document.getElementById("report-data").textContent);
 const TS = D.ts, T = TS.t, FPS = D.fps, W = D.window, M = D.metrics;
+// The annotated video holds one picture per analyzed frame at VFPS. Video time and
+// analysis time differ for variable-frame-rate and slow-motion clips, so the two are
+// linked by frame number, never by seconds.
+const VFPS = D.video_fps || FPS;
 const MPP = D.calibration.meters_per_px;
 const state = { units: MPP ? D.default_units : "px", playhead: null };
 const charts = [];
@@ -222,7 +226,8 @@ $("#title").textContent = D.title;
   const c = D.calibration, v = D.video, b = D.batter;
   const items = [
     ["Bats", b.bats + (b.handedness_source === "auto-detected" ? " (auto)" : "")],
-    ["Frame rate", fmt(v.fps, 0) + " fps"],
+    ["Frame rate", fmt(v.fps, 0) + " fps" + (v.timing && v.timing.variable_frame_rate ? " (variable)" : "")
+                   + (v.timing && v.timing.slowdown > 1.05 ? ` (slow-mo ${fmt(v.timing.slowdown, 0)}×)` : "")],
     ["Swing window", W.start != null ? `${W.start.toFixed(2)}–${W.end.toFixed(2)} s` : "–"],
     ["Calibration", c.method === "batter_height" ? `batter height ${fmt(c.batter_height_m / 0.0254, 0)} in`
                    : c.method === "reference_line" ? "reference line" : "none (pixels)"],
@@ -368,20 +373,22 @@ function buildVideo() {
   const ro = el("div", { class: "readout", id: "readout" });
   bar.append(speeds, step, ro); box.append(bar);
   video.addEventListener("loadedmetadata", () => { video.playbackRate = 0.25; seek(W.start ?? 0); });
-  const tick = () => { updatePlayhead(video.currentTime); if (!video.paused) requestAnimationFrame(tick); };
+  const tick = () => { showFrame(frameAtVideoTime(video.currentTime)); if (!video.paused) requestAnimationFrame(tick); };
   video.addEventListener("play", () => requestAnimationFrame(tick));
-  video.addEventListener("seeked", () => updatePlayhead(video.currentTime));
+  video.addEventListener("seeked", () => showFrame(frameAtVideoTime(video.currentTime)));
   document.addEventListener("keydown", e => {
     if (e.target.closest && e.target.closest("input,textarea,svg")) return;
     if (e.key === ",") stepFrame(-1); if (e.key === ".") stepFrame(1);
   });
 }
 // Video times are aimed at the middle of a frame so rounding never lands on the neighbour.
-function seek(t) { if (!video) return; video.pause(); video.currentTime = Math.max(0, t + 0.5 / FPS); updatePlayhead(t + 0.5 / FPS); }
-function stepFrame(d) { if (!video) return; const i = nearestIndex(video.currentTime - 0.5 / FPS) + d;
-  seek(T[Math.max(0, Math.min(T.length - 1, i))]); }
-function updatePlayhead(tVideo) {
-  const i = nearestIndex(tVideo - 0.5 / FPS); const t = T[i]; state.playhead = t;
+const clampFrame = i => Math.max(0, Math.min(T.length - 1, i));
+function frameAtVideoTime(vt) { return clampFrame(Math.floor(vt * VFPS + 1e-6)); }
+function seekFrame(i) { i = clampFrame(i); if (video) { video.pause(); video.currentTime = (i + 0.5) / VFPS; } showFrame(i); }
+function seek(t) { seekFrame(nearestIndex(t)); }
+function stepFrame(d) { if (!video) return; seekFrame(frameAtVideoTime(video.currentTime) + d); }
+function showFrame(i) {
+  const t = T[i]; state.playhead = i;
   for (const c of charts) c.setPlayhead && c.setPlayhead(t, i);
   const ro = $("#readout");
   if (ro) {
@@ -499,7 +506,7 @@ function lineChart(cfg) {
       if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") { ev.preventDefault(); show((cur ?? i0) + (ev.key === "ArrowRight" ? 1 : -1)); }
       if (ev.key === "Enter") seek(T[cur ?? i0]);
     });
-    if (state.playhead != null) api.setPlayhead(state.playhead);
+    if (state.playhead != null) api.setPlayhead(T[state.playhead], state.playhead);
     if (!tableBox.hidden) fillTable();
   }
   const api = {
@@ -565,7 +572,7 @@ function pathChart() {
       tip.style.top = (Y(q.y) / H * plot.clientHeight) + "px"; tip.style.opacity = 1; });
     hit.addEventListener("pointerleave", () => { hv.setAttribute("opacity", 0); tip.style.opacity = 0; });
     hit.addEventListener("click", ev => { const q = nearest(ev); if (q) seek(T[q.i]); });
-    if (state.playhead != null) api.setPlayhead(state.playhead);
+    if (state.playhead != null) api.setPlayhead(T[state.playhead], state.playhead);
   }
   const api = { card, render, setPlayhead(t, i) { if (!geo) return; const c = plot.querySelector(".ph"); if (!c) return;
     const q = geo.pts[0].find(p => p.i === i); c.setAttribute("opacity", q ? 1 : 0);
@@ -692,7 +699,7 @@ function renderAll() {
   for (const b of $("#units").querySelectorAll("button")) b.setAttribute("aria-pressed", b.dataset.u === state.units ? "true" : "false");
   renderTiles(); renderSequence(); renderTable();
   for (const c of charts) c.render();
-  if (state.playhead != null) updatePlayhead(state.playhead + 0.5 / FPS);
+  if (state.playhead != null) showFrame(state.playhead);
 }
 renderAll();
 let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(renderAll, 120); });

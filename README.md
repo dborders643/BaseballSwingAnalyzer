@@ -43,7 +43,7 @@ Run `uv run baseball-thing --help` for all options. These are the useful ones:
 | Option | Purpose |
 | --- | --- |
 | `--height` / `--ref-line` + `--ref-length` / `--calibrate-interactive` | pixel → real-world scale |
-| `--fps` | true capture rate when the container reports the playback rate |
+| `--fps` | true capture rate of slow-motion footage that doesn't record it (see *Frame rate and timing*) |
 | `--bats R\|L\|auto` | handedness (auto-detection explains its reasoning in the log) |
 | `--start` / `--end` / `--search` | manual swing window, or restrict auto-detection |
 | `--model lite\|full\|heavy` | accuracy vs speed (full ≈ 30–40 fps on a laptop CPU) |
@@ -110,8 +110,9 @@ video ─▶ pose tracking ─▶ calibration ─▶ gap-fill + smoothing ─▶
 
 ## Metric definitions
 
-All velocity metrics report an **average over the swing window** and a **peak**. All distance metrics report a
-**maximum**. Linear quantities are measured in the image plane and then scaled.
+All velocity metrics report an **average over the swing window** and a **peak**, taken from the start of the
+window to 0.1 s after estimated contact (later in the follow-through the wrists are often blurred or hidden, so
+speed spikes there are mostly tracking noise). All distance metrics report a **maximum**. Linear quantities are measured in the image plane and then scaled.
 
 | Metric | Definition |
 | --- | --- |
@@ -125,7 +126,9 @@ All velocity metrics report an **average over the swing window** and a **peak**.
 
 **Swing events.** *Contact (est.)* is the peak of hand speed measured relative to the pelvis. Measuring relative
 to the pelvis ignores running out of the box and camera panning. Peak hand speed comes a few milliseconds before
-true ball contact. *Foot plant* is when the lead ankle settles after its stride. The window runs from the earlier
+true ball contact. Contact is never placed in the first or last 0.05 s of the clip. *Foot plant* is the earlier of
+two moments: the lead ankle settling after its stride, or the stride length reaching 95% of its widest. The
+second catches hitters whose lead foot keeps pivoting after it lands. The window runs from the earlier
 of stride onset or hand-load onset to the end of the follow-through.
 
 **Handedness (`--bats auto`).** The tool combines three 3D cues and logs which ones it used. In order of weight:
@@ -135,6 +138,31 @@ of stride onset or hand-load onset to the end of the follow-through.
 3. Which shoulder the hands are set near.
 
 If it reports `LOW CONFIDENCE`, pass `--bats`.
+
+## Frame rate and timing
+
+Any frame rate works, from about 10 fps up to high-speed cameras at 1000+ fps. Every speed is distance divided
+by the real time between frames, and that time is worked out per clip:
+
+- **Constant frame rate** (most cameras). Frames are `1 / fps` apart. The container's rate is used when it
+  agrees with the frame timestamps, so 29.97 stays 29.97. The measured rate is used when it doesn't.
+- **Variable frame rate** (many phone recordings, screen captures, clips with dropped frames). The tool reads
+  every frame's own timestamp while tracking. Velocities use the chain rule, *dx/dt = (dx/dframe) / (dt/dframe)*,
+  with the same Savitzky–Golay filter on both parts. This is exact for steady motion however uneven the
+  spacing. The log, the JSON (`video.timing`) and the report say when a clip is variable-rate.
+- **Slow motion.** A slowed-down file plays back slower than it was filmed. If you don't correct for that, every
+  speed comes out several times too low. The capture rate is read from the file's metadata when the camera
+  writes it (Android's `com.android.capture.fps`). Otherwise pass `--fps 240` (or whatever the capture rate
+  was). Times are then rescaled to real time, including the timestamps given to MediaPipe. If neither is
+  available and the swing is implausibly slow (hands under 2 body-heights/s), the tool warns that the clip
+  looks slowed down.
+- **Repeated frames** are detected relative to the motion in nearby frames, not with a fixed threshold. That
+  way a batter standing still at 240 fps is not mistaken for a frozen replay.
+
+The smoothing window is set in seconds (`--smooth-seconds`, default 0.09 s), so it covers the same stretch of
+the swing at every frame rate. The annotated video is written at the clip's average real frame rate, and the
+report links it to the charts by frame number. That keeps them in step for variable-rate and slow-motion clips,
+where video time and real time differ.
 
 ## Robustness
 
@@ -147,8 +175,10 @@ If it reports `LOW CONFIDENCE`, pass `--bats`.
 - **Other people in frame.** Up to 3 poses are detected per frame. The batter is picked as the tallest person
   (or the one nearest `--target-point`) and then followed by hip-centre continuity. Jumps are rejected.
 - **Repeated frames.** Slow-motion replays and frame-rate-converted uploads repeat frames, which produces
-  zero-then-double velocities. Repeats are detected inside the batter's bounding box and interpolated over.
-  The effective frame rate is reported.
+  zero-then-double velocities. Repeats are detected inside the batter's bounding box (a frame that barely
+  changes while its neighbours do) and interpolated over. The effective frame rate is reported.
+- **Native log noise.** MediaPipe's C++ layer prints model-loading messages straight to the terminal. They
+  are hidden; set `BASEBALL_THING_NATIVE_LOGS=1` to see them when debugging.
 - **Filtering.** The Savitzky–Golay derivative is cubic when the window has ≥ 9 frames, which keeps peaks
   within ~1%. Below that it is quadratic, which is more stable but reads peaks low.
 - **Bat-tip tracker.** If the bat-tip path comes out shorter than the hand path, the tracker has lost the bat,

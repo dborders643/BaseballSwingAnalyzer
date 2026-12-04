@@ -41,6 +41,12 @@ ANKLE_FRACTION = 0.15
 STRIDE_LOOKBACK_S = 2.0
 MAX_FOLLOW_THROUGH_S = 0.6
 MIN_STRIDE_SPEED_HEIGHTS = 0.4  # lead-ankle peak below this (heights/s) = no real stride (e.g. no-stride hitter)
+# The foot is down once the stride (ankle-to-ankle distance) has reached this share
+# of its widest point. Needed because the lead ankle keeps moving after landing
+# (the foot pivots and the knee braces), so its speed alone can miss the plant.
+STRIDE_PLATEAU_FRACTION = 0.95
+EDGE_GUARD_S = 0.05  # contact is not searched for this close to the start or end of the clip
+MIN_STRIDE_WIDENING_HEIGHTS = 0.05  # the plateau rule applies only if the stride widened this much
 
 
 @dataclass
@@ -82,11 +88,22 @@ def _walk(sig: np.ndarray, start: int, stop: int, step: int, threshold: float) -
     return i
 
 
-def _search_range(n: int, fps: float, search: tuple[float, float] | None) -> tuple[int, int]:
+def frame_at(t: np.ndarray, seconds: float) -> int:
+    """Index of the frame nearest to ``seconds`` on the real time axis ``t``."""
+    i = int(np.searchsorted(t, seconds))
+    if i >= len(t):
+        return len(t) - 1
+    if i > 0 and (seconds - t[i - 1]) <= (t[i] - seconds):
+        return i - 1
+    return i
+
+
+def _search_range(t: np.ndarray, search: tuple[float, float] | None) -> tuple[int, int]:
+    n = len(t)
     if search is None:
         return 0, n - 1
-    a = max(0, int(round(search[0] * fps)))
-    b = min(n - 1, int(round(search[1] * fps)))
+    a = max(0, frame_at(t, search[0]))
+    b = min(n - 1, frame_at(t, search[1]))
     if b <= a:
         raise AnalysisError("Swing search range is empty.")
     return a, b
@@ -109,6 +126,12 @@ def find_contact(kin, lo: int, hi: int) -> int:
     Without usable rotation data it falls back to hand speed alone.
     """
     hands = kin.hands_rel_speed
+    # Contact is never in the clip's first or last moments (a load and a follow-through
+    # have to fit around it), and that is exactly where smoothed derivatives are least
+    # reliable, so a spike there must not win.
+    margin = max(1, int(round(EDGE_GUARD_S * kin.fps)))
+    if min(hi, kin.n - 1 - margin) - max(lo, margin) >= 2:
+        lo, hi = max(lo, margin), min(hi, kin.n - 1 - margin)
     if not np.isfinite(hands[lo:hi + 1]).any():
         raise AnalysisError("Wrists were not tracked in the swing region; cannot find the swing.")
     rot = _normalized(np.abs(kin.torso_ang_vel), lo, hi)
@@ -144,7 +167,7 @@ def infer_lead_side(kin, search=None) -> tuple[str, str]:
       3. Stance: the hands are set nearer the trail shoulder.
     """
     fps, w = kin.fps, kin.world
-    lo, hi = _search_range(kin.n, fps, search)
+    lo, hi = _search_range(kin.t, search)
     contact = find_contact(kin, lo, hi)
     a = max(lo, contact - int(STRIDE_LOOKBACK_S * fps))
     stance = slice(a, max(a + 3, contact - int(0.4 * fps)))
@@ -201,9 +224,9 @@ def infer_lead_side(kin, search=None) -> tuple[str, str]:
 # Window
 # --------------------------------------------------------------------------- #
 
-def _foot_plant(lead_ankle_speed: np.ndarray, contact: int, lo: int, fps: float,
+def _foot_plant(lead_ankle_speed: np.ndarray, stride_px: np.ndarray, contact: int, lo: int, fps: float,
                 height_px: float) -> tuple[int | None, int | None, str | None]:
-    """Locate (stride_start, foot_plant) from the lead-ankle speed before contact."""
+    """Locate (stride_start, foot_plant) from the lead-ankle speed and stride length before contact."""
     a = max(lo, contact - int(STRIDE_LOOKBACK_S * fps))
     seg = lead_ankle_speed[a:contact + 1]
     if not np.isfinite(seg).any():
@@ -215,6 +238,13 @@ def _foot_plant(lead_ankle_speed: np.ndarray, contact: int, lo: int, fps: float,
     thr = ANKLE_FRACTION * peak
     stride_start = _walk(lead_ankle_speed, k, a, -1, thr)
     plant = _walk(lead_ankle_speed, k, contact, +1, thr)
+    seg = stride_px[stride_start:contact + 1]
+    if np.isfinite(seg).any() and np.isfinite(stride_px[stride_start]):
+        widest = np.nanmax(seg)
+        if widest - stride_px[stride_start] >= MIN_STRIDE_WIDENING_HEIGHTS * height_px:
+            reached = np.flatnonzero(seg >= STRIDE_PLATEAU_FRACTION * widest)
+            if len(reached):
+                plant = min(plant, stride_start + int(reached[0]))
     return stride_start, plant, None
 
 
@@ -238,14 +268,14 @@ def _finish(kin, start: int, contact: int, hi: int, peak: float) -> int:
 def detect_swing_window(kin, body_height_px: float, search: tuple[float, float] | None = None) -> SwingWindow:
     """Automatic window from the kinematics (see module docstring)."""
     fps, n = kin.fps, kin.n
-    lo, hi = _search_range(n, fps, search)
+    lo, hi = _search_range(kin.t, search)
     s = kin.hands_rel_speed
     contact = find_contact(kin, lo, hi)
     peak = s[contact]
     notes = []
 
     hand_start = _walk(s, contact, lo, -1, HAND_ONSET_FRACTION * peak)
-    stride_start, plant, why = _foot_plant(kin.lead_ankle_speed, contact, lo, fps, body_height_px)
+    stride_start, plant, why = _foot_plant(kin.lead_ankle_speed, kin.stride_px, contact, lo, fps, body_height_px)
     if why:
         notes.append(why)
     start = hand_start if stride_start is None else min(hand_start, stride_start)
@@ -267,5 +297,6 @@ def manual_swing_window(kin, start_frame: int, end_frame: int, body_height_px: f
         raise AnalysisError(f"Manual swing window [{start_frame}, {end_frame}] is too short "
                             f"(clip has {n} frames).")
     contact = find_contact(kin, start, end)
-    stride_start, plant, why = _foot_plant(kin.lead_ankle_speed, contact, start, kin.fps, body_height_px)
+    stride_start, plant, why = _foot_plant(kin.lead_ankle_speed, kin.stride_px, contact, start, kin.fps,
+                                          body_height_px)
     return SwingWindow(start, end, contact, plant, stride_start, "manual", [why] if why else [])

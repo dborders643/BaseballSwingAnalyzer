@@ -27,8 +27,9 @@ from .errors import AnalysisError
 from .pose_tracker import PoseTrack, ensure_model, track_video
 from .signal_processing import polyorder_for, savgol_window
 from .report import flatten, format_table, write_csv, write_json, write_timeseries_csv
-from .swing_window import detect_swing_window, infer_lead_side, manual_swing_window
-from .video_io import probe_video, read_frame
+from .swing_window import detect_swing_window, frame_at, infer_lead_side, manual_swing_window
+from .timing import resolve_timing
+from .video_io import probe_video, read_frame, warn_if_low_fps
 
 log = logging.getLogger("baseball_thing")
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -110,6 +111,28 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# Real swings peak at roughly 3-7 batter heights per second at the hands (even when
+# under-read at 30 fps). Far below that, the clip is almost certainly slowed down.
+SLOW_MOTION_HAND_SPEED_HEIGHTS = 2.0
+
+
+def _looks_slowed_down(metrics: dict, body_height_px: float, timing) -> str | None:
+    """A warning when the swing is implausibly slow for real time (unflagged slow motion)."""
+    if not body_height_px or abs(timing.slowdown - 1) > 0.01:
+        return None  # already corrected for slow motion
+    hs = metrics.get("hand_speed", {})
+    peaks = [(hs.get(k) or {}).get("peak", {}).get("px_s") for k in ("lead_wrist", "trail_wrist", "hands_midpoint")]
+    peaks = [p for p in peaks if p is not None]
+    if not peaks:
+        return None
+    rate = max(peaks) / body_height_px
+    if rate >= SLOW_MOTION_HAND_SPEED_HEIGHTS:
+        return None
+    return (f"The hands peak at only {rate:.1f} body heights/s (real swings: ~3-7), so this clip looks "
+            "slowed down. If it is slow motion, re-run with --fps set to the capture rate "
+            "(e.g. --fps 240) so times and speeds are real-world.")
+
+
 def run(args: argparse.Namespace) -> dict:
     video = Path(args.video)
     progress = not args.quiet
@@ -126,14 +149,13 @@ def run(args: argparse.Namespace) -> dict:
     info = probe_video(video, args.fps)
     out_dir = Path(args.out_dir) if args.out_dir else Path.cwd() / "output" / video.stem
     out_dir.mkdir(parents=True, exist_ok=True)
-    log.info("Video: %dx%d, %.2f fps (%s), ~%d frames", info.width, info.height, info.fps,
-             info.fps_source, info.frame_count)
+    log.info("Video: %dx%d, %.2f fps (%s), ~%d frames", info.width, info.height, info.playback_fps,
+             "container" if info.fps_source == "slow-motion metadata" else info.fps_source, info.frame_count)
 
     # 2. Pose tracking (cached) -------------------------------------------
     cache = out_dir / "pose_track.npz"
     if args.reuse_tracking and cache.exists():
         track = PoseTrack.load(cache)
-        track.fps = info.fps  # honour a new --fps without re-tracking
         log.info("Reusing pose tracking from %s", cache)
     else:
         model = ensure_model(args.model, args.models_dir)
@@ -143,6 +165,15 @@ def run(args: argparse.Namespace) -> dict:
                             min_tracking_confidence=args.min_tracking_confidence,
                             target_point=args.target_point, show_progress=progress)
         track.save(cache)
+    # Real time of every frame, from the decoded timestamps (re-done on reuse so a new --fps applies).
+    timing = resolve_timing(track.frame_times, info.playback_fps, n_frames=track.n_frames,
+                            true_fps=info.true_fps, source=info.fps_source)
+    track.apply_timing(timing)
+    info.fps = timing.fps
+    log.info("Timing: %s", timing.describe())
+    if timing.variable:
+        log.info("Variable frame rate: speeds use each frame's real timestamp.")
+    warn_if_low_fps(timing.fps)
     quality = track.quality_report(args.visibility_threshold)
     log.info("Batter detected in %.0f%% of %d frames", 100 * quality["detection_rate"], track.n_frames)
     for name, rate in quality["landmark_confident_rate"].items():
@@ -176,8 +207,8 @@ def run(args: argparse.Namespace) -> dict:
 
     # 5. Swing window --------------------------------------------------------
     if args.start is not None or args.end is not None:
-        s = int(round((args.start or 0) * kin.fps))
-        e = int(round(args.end * kin.fps)) if args.end is not None else kin.n - 1
+        s = frame_at(kin.t, args.start or 0.0)
+        e = frame_at(kin.t, args.end) if args.end is not None else kin.n - 1
         window = manual_swing_window(kin, s, e, calib.body_height_px)
     else:
         window = detect_swing_window(kin, calib.body_height_px, args.search)
@@ -213,7 +244,7 @@ def run(args: argparse.Namespace) -> dict:
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tool_version": __version__,
-        "video": info.to_dict(),
+        "video": {**info.to_dict(), "timing": timing.to_dict()},
         "batter": {"lead_side": lead_side, "bats": "R" if lead_side == "left" else "L",
                    "handedness_source": args.bats if args.bats != "auto" else "auto-detected"},
         "calibration": calib.to_dict(),
@@ -226,6 +257,10 @@ def run(args: argparse.Namespace) -> dict:
         "metrics": metrics,
         "notes": notes + window.notes + kin.warnings,
     }
+    slow = _looks_slowed_down(metrics, calib.body_height_px, timing)
+    if slow:
+        log.warning(slow)
+        notes.append(slow)
     rows = flatten(metrics)
     paths = {
         "json": write_json(report, out_dir / "swing_metrics.json"),
@@ -234,7 +269,9 @@ def run(args: argparse.Namespace) -> dict:
     }
 
     print()
-    print(f"SWING SUMMARY - {video.name}  ({info.fps:.0f} fps, window {kin.t[window.start]:.2f}-"
+    rate = f"{info.fps:.0f} fps" + (" VFR" if timing.variable else "") + (
+        f", {timing.slowdown:.0f}x slow-mo" if timing.slowdown > 1.05 else "")
+    print(f"SWING SUMMARY - {video.name}  ({rate}, window {kin.t[window.start]:.2f}-"
           f"{kin.t[window.end]:.2f} s, bats {report['batter']['bats']}, calibration: {calib.method})")
     print(format_table(rows, args.units))
     seq = metrics["angular_velocity"]["peak_sequence"]

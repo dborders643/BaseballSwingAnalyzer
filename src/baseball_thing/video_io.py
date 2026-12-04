@@ -1,14 +1,20 @@
 """Video ingestion: probing metadata (FPS, size, length) and iterating frames.
 
 Frame rate matters more than anything else in this project: every velocity is
-``displacement * fps``. Phone slow-motion clips sometimes report the *playback*
-rate (e.g. 30 fps) rather than the *capture* rate (e.g. 240 fps), so the probed
-value can be overridden from the command line.
+distance / time. The container's nominal rate is only a starting point: the
+tracker records every frame's real timestamp (see ``timing.py``), which handles
+variable-frame-rate phone video. Slow-motion clips often report the *playback*
+rate (e.g. 30 fps) rather than the *capture* rate (e.g. 240 fps); Android writes
+the capture rate into the file's metadata, which is read here, and ``--fps``
+overrides it for anything else.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import shutil
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterator
@@ -27,8 +33,10 @@ FALLBACK_FPS = 30.0
 @dataclass
 class VideoInfo:
     path: str
-    fps: float
-    fps_source: str  # "container" or "user override" or "fallback"
+    fps: float          # best estimate of the real capture rate (refined after decoding, see timing.py)
+    fps_source: str     # "container", "user override", "slow-motion metadata" or "fallback"
+    playback_fps: float  # the container's nominal (playback) rate
+    true_fps: float | None  # capture rate when known to differ from playback (--fps / metadata)
     frame_count: int  # container estimate; the tracker counts the frames it actually decodes
     width: int
     height: int
@@ -70,20 +78,63 @@ def probe_video(path: str | Path, fps_override: float | None = None) -> VideoInf
     finally:
         cap.release()
 
+    playback = container_fps if 1.0 <= container_fps <= 10000.0 else None
+    capture = _capture_fps_metadata(path)
+    true_fps = None
     if fps_override:
-        fps, source = float(fps_override), "user override"
-    elif 1.0 <= container_fps <= 2000.0:
-        fps, source = container_fps, "container"
+        fps, source, true_fps = float(fps_override), "user override", float(fps_override)
+    elif capture and playback and capture > 1.2 * playback:
+        fps, source, true_fps = capture, "slow-motion metadata", capture
+        log.info("Slow-motion clip: captured at %.0f fps, stored for %.0f fps playback. "
+                 "Using the capture rate.", capture, playback)
+    elif playback:
+        fps, source = playback, "container"
     else:
-        log.warning("Container FPS (%.2f) is missing or implausible; assuming %.0f fps. "
+        log.warning("Container FPS (%.2f) is missing or implausible; using frame timestamps or %.0f fps. "
                     "Pass --fps to set the true capture rate.", container_fps, FALLBACK_FPS)
         fps, source = FALLBACK_FPS, "fallback"
 
-    if fps < 60:
-        log.warning("Video is %.0f fps. Wrists move ~25-35 cm per frame at contact at this rate, "
-                    "so peak speeds will be under-estimated; 120-240 fps is recommended.", fps)
+    return VideoInfo(str(path), fps, source, playback or fps, true_fps, frame_count, width, height)
 
-    return VideoInfo(str(path), fps, source, frame_count, width, height)
+
+# Tags where cameras record the real capture rate of slow-motion video.
+_CAPTURE_FPS_TAGS = ("com.android.capture.fps", "com.apple.quicktime.capture.fps", "capture_fps")
+
+
+def _capture_fps_metadata(path: Path) -> float | None:
+    """Capture frame rate stored in the file's metadata (slow-motion phone video), if any."""
+    exe = shutil.which("ffprobe")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "-v", "error", "-show_entries", "format_tags:stream_tags",
+                              "-of", "json", str(path)], capture_output=True, text=True, timeout=30)
+        data = json.loads(out.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    tags = dict((data.get("format") or {}).get("tags") or {})
+    for st in data.get("streams") or []:
+        tags.update(st.get("tags") or {})
+    for key in _CAPTURE_FPS_TAGS:
+        for k, v in tags.items():
+            if k.lower() == key:
+                try:
+                    fps = float(v)
+                except ValueError:
+                    continue
+                if 1.0 <= fps <= 10000.0:
+                    return fps
+    return None
+
+
+def warn_if_low_fps(fps: float) -> None:
+    if fps < 60:
+        cm = 1000.0 / fps  # hands move ~10 m/s near contact
+        log.warning("Video is %.0f fps. The hands move ~%.0f cm between frames near contact at this rate, "
+                    "so peak speeds will be under-estimated; 120-240 fps is recommended.", fps, cm)
+    if fps < 20:
+        log.warning("Below 20 fps the swing spans only a few frames; treat every speed and timing "
+                    "number as a rough estimate.")
 
 
 def iter_frames(path: str | Path, start: int = 0, stop: int | None = None) -> Iterator[tuple[int, np.ndarray]]:
@@ -105,6 +156,28 @@ def iter_frames(path: str | Path, start: int = 0, stop: int | None = None) -> It
                 break
             if idx >= start:
                 yield idx, frame
+            idx += 1
+    finally:
+        cap.release()
+
+
+def iter_frames_timed(path: str | Path) -> Iterator[tuple[int, np.ndarray, float]]:
+    """Yield ``(frame_index, bgr_frame, timestamp_s)`` for every frame.
+
+    The timestamp is the decoder's presentation time for that frame (file time,
+    so a slow-motion file reports playback time). NaN when the backend has none.
+    """
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise AnalysisError(f"OpenCV could not open the video: {path}")
+    try:
+        idx = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+            yield idx, frame, (ms / 1000.0 if ms is not None and np.isfinite(ms) else float("nan"))
             idx += 1
     finally:
         cap.release()

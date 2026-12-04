@@ -31,6 +31,13 @@ def _quality_flags(report: dict, kin) -> list[dict]:
     fps = report["video"]["fps"]
     q = report["tracking_quality"]
     eff = q.get("effective_fps", fps)
+    timing = report["video"].get("timing") or {}
+    if timing.get("slowdown", 1) > 1.05:
+        flags.append({"level": "good", "text": f"Slow-motion clip: captured at {timing['fps']:.0f} fps, played back "
+                                               f"{timing['slowdown']:.0f}x slower. Times and speeds are real-world."})
+    if timing.get("variable_frame_rate"):
+        flags.append({"level": "good", "text": f"Variable frame rate ({timing['min_fps']:.0f}-{timing['max_fps']:.0f} fps): "
+                                               "speeds use each frame's real timestamp."})
     if eff < 100:
         flags.append({"level": "warning", "text": f"Effective frame rate {eff:.0f} fps: peaks are under-read. "
                                                   "Film at 120-240 fps for reliable speeds."})
@@ -45,7 +52,7 @@ def _quality_flags(report: dict, kin) -> list[dict]:
     if report["calibration"]["method"] == "none":
         flags.append({"level": "serious", "text": "No calibration: values are in pixels. Re-run with --height."})
     for note in report.get("notes", []):
-        if "LOW CONFIDENCE" in note or "lost the bat" in note or "cut off" in note:
+        if "LOW CONFIDENCE" in note or "lost the bat" in note or "cut off" in note or "slowed down" in note:
             flags.append({"level": "warning", "text": note})
     return flags
 
@@ -97,6 +104,7 @@ def build_payload(report: dict, rows: list[Row], kin, window, calib, video_file:
         "window": {"start": t(s), "end": t(e), "contact": t(window.contact), "foot_plant": t(window.foot_plant),
                    "stride_start": t(window.stride_start), "launch": t(launch), "method": window.method},
         "fps": kin.fps,
+        "video_fps": kin.fps,  # the annotated video is written at the average real frame rate
         "default_units": units if calib.calibrated else "px",
         "ts": ts,
     }

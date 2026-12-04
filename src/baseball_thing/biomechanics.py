@@ -152,6 +152,9 @@ def compute_kinematics(
 ) -> Kinematics:
     fps = track.fps
     n = track.n_frames
+    t = track.t
+    # Uneven frame spacing (variable frame rate): derivatives use the real timestamps.
+    t_var = t if (track.timing is not None and track.timing.variable) else None
     window = sp.savgol_window(fps, smooth_seconds)
     max_gap = max(2, int(round(max_gap_seconds * fps)))
     warnings: list[str] = []
@@ -169,7 +172,7 @@ def compute_kinematics(
     xy = sp.fill_gaps_nd(xy_raw, max_gap)
     world = sp.fill_gaps_nd(world_raw, max_gap)
     xy_s = sp.smooth(xy, fps, window)
-    vel = sp.derivative(xy, fps, window)
+    vel = sp.derivative(xy, fps, window, t_var)
 
     trail_side = L.other_side(lead_side)
     li = {j: L.side_index(lead_side, j) for j in ("wrist", "ankle")}
@@ -226,18 +229,18 @@ def compute_kinematics(
     rot_window = sp.savgol_window(fps, smooth_seconds * ROTATION_SMOOTH_FACTOR)
     for name, raw in (("hip", hip_raw), ("shoulder", sh_raw), ("torso", torso_raw)):
         unwrapped = sp.unwrap_deg(raw)
-        angles[name] = (sp.smooth(unwrapped, fps, rot_window), sp.derivative(unwrapped, fps, rot_window))
+        angles[name] = (sp.smooth(unwrapped, fps, rot_window), sp.derivative(unwrapped, fps, rot_window, t_var))
     separation = np.abs(sp.wrap_deg(angles["shoulder"][0] - angles["hip"][0]))
 
     tip = tip_vel = tip_speed = None
     if bat_tip_xy is not None:
         tip_filled = sp.fill_gaps_nd(bat_tip_xy, max_gap)
         tip = sp.smooth(tip_filled, fps, window)
-        tip_vel = sp.derivative(tip_filled, fps, window)
+        tip_vel = sp.derivative(tip_filled, fps, window, t_var)
         tip_speed = np.linalg.norm(tip_vel, axis=1)
 
     return Kinematics(
-        fps=fps, t=np.arange(n) / fps, lead_side=lead_side, rotation_source=rotation_source,
+        fps=fps, t=t, lead_side=lead_side, rotation_source=rotation_source,
         lead_wrist=xy_s[:, li["wrist"]], trail_wrist=xy_s[:, ti["wrist"]],
         hands=hands, hands_vel=hands_vel,
         lead_wrist_speed=lead_wrist_speed, trail_wrist_speed=trail_wrist_speed, hands_speed=hands_speed,
@@ -279,13 +282,23 @@ class _Units:
         return {"px_s": _f(px_s), "m_s": _f(ms), "mph": _f(None if ms is None else ms * MPS_TO_MPH)}
 
 
-def _window_stats(sig: np.ndarray, s: int, e: int, t: np.ndarray) -> tuple[float | None, float | None, int | None]:
-    """(mean, max, frame of max) of a non-negative signal over frames [s, e]."""
+# Peaks are taken from the swing start to this long after contact. The swing's fastest
+# moments are at and just after contact; later in the follow-through the wrists are
+# often blurred or hidden behind the body, so speed spikes there are mostly tracking noise.
+PEAK_AFTER_CONTACT_S = 0.1
+
+
+def _window_stats(sig: np.ndarray, s: int, e: int, t: np.ndarray,
+                  peak_end: int | None = None) -> tuple[float | None, float | None, int | None]:
+    """(mean over [s, e], max over [s, peak_end], frame of max) of a non-negative signal."""
     seg = sig[s:e + 1]
     if not np.isfinite(seg).any():
         return None, None, None
-    k = int(np.nanargmax(seg))
-    return float(np.nanmean(seg)), float(seg[k]), s + k
+    pseg = sig[s:(e if peak_end is None else min(e, peak_end)) + 1]
+    if not np.isfinite(pseg).any():
+        pseg = seg
+    k = int(np.nanargmax(pseg))
+    return float(np.nanmean(seg)), float(pseg[k]), s + k
 
 
 def _event(frame: int | None, t: np.ndarray) -> dict | None:
@@ -318,12 +331,15 @@ def summarize(kin: Kinematics, window, calib: Calibration) -> dict:
     units = _Units(calib)
     contact = window.contact
     launch = window.foot_plant if window.foot_plant is not None else s
+    peak_end = None
+    if contact is not None:
+        peak_end = int(np.searchsorted(t, t[contact] + PEAK_AFTER_CONTACT_S + 1e-9, side="right")) - 1
 
     # Hand speed -----------------------------------------------------------
     hand_speed = {}
     for name, sig in (("lead_wrist", kin.lead_wrist_speed), ("trail_wrist", kin.trail_wrist_speed),
                       ("hands_midpoint", kin.hands_speed)):
-        avg, peak, k = _window_stats(sig, s, e, t)
+        avg, peak, k = _window_stats(sig, s, e, t, peak_end)
         hand_speed[name] = {"average": units.speed(avg), "peak": units.speed(peak),
                             "peak_event": _event(k, t)}
 
@@ -331,7 +347,7 @@ def summarize(kin: Kinematics, window, calib: Calibration) -> dict:
     angular = {}
     for name, sig in (("hips", kin.hip_ang_vel), ("shoulders", kin.shoulder_ang_vel),
                       ("torso", kin.torso_ang_vel)):
-        avg, peak, k = _window_stats(np.abs(sig), s, e, t)
+        avg, peak, k = _window_stats(np.abs(sig), s, e, t, peak_end)
         angular[name] = {"average_deg_s": _f(avg), "peak_deg_s": _f(peak), "peak_event": _event(k, t)}
     # Kinematic sequence: proximal-to-distal order of peak timing.
     peaks = {n: angular[n]["peak_event"]["time_s"] for n in ("hips", "torso", "shoulders")
@@ -401,7 +417,7 @@ def summarize(kin: Kinematics, window, calib: Calibration) -> dict:
 
     return {
         "swing_window": {"method": window.method, "start": _event(s, t), "end": _event(e, t),
-                         "duration_s": _f((e - s) / kin.fps), "notes": window.notes},
+                         "duration_s": _f(kin.t[e] - kin.t[s]), "notes": window.notes},
         "events": {"stance": _event(s, t), "stride_start": _event(window.stride_start, t),
                    "foot_plant": _event(window.foot_plant, t), "peak_separation": _event(sep_peak_frame, t),
                    "contact_est": _event(contact, t), "finish": _event(e, t)},

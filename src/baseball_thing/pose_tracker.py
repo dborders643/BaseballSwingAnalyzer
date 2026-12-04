@@ -12,13 +12,14 @@ for several poses and the batter is followed by spatial continuity.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import sys
 import time
 import urllib.request
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -34,9 +35,41 @@ from mediapipe.tasks.python import vision  # noqa: E402
 
 from . import landmarks as L  # noqa: E402
 from .errors import AnalysisError  # noqa: E402
-from .video_io import VideoInfo, iter_frames  # noqa: E402
+from .timing import FrameTiming  # noqa: E402
+from .video_io import VideoInfo, iter_frames_timed  # noqa: E402
 
 log = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _quiet_native_stderr():
+    """Silence C++ log lines (LiteRT / XNNPACK / glog) written straight to file descriptor 2.
+
+    MediaPipe's native layer ignores Python logging and prints a screenful of INFO
+    and "Sparsity tensors" lines when a model loads or unloads. Python's own stderr
+    is flushed first and restored after. Set BASEBALL_THING_NATIVE_LOGS=1 to see them.
+    """
+    if os.environ.get("BASEBALL_THING_NATIVE_LOGS"):
+        yield
+        return
+    try:
+        sys.stderr.flush()
+        saved = os.dup(2)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        yield
+        return
+    try:
+        os.dup2(devnull, 2)
+        yield
+    finally:
+        try:
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+        os.dup2(saved, 2)
+        os.close(saved)
+        os.close(devnull)
 
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
              "pose_landmarker_{v}/float16/latest/pose_landmarker_{v}.task")
@@ -82,10 +115,24 @@ class PoseTrack:
     detected: np.ndarray    # (N,) bool - batter found in this frame
     candidates: np.ndarray  # (N,) int - number of people the model found
     duplicate: np.ndarray | None = None  # (N,) bool - frame repeats the previous one (see below)
+    frame_times: np.ndarray | None = None  # (N,) decoded timestamps, seconds of file time (NaN if unknown)
+    # Real time axis; set by ``apply_timing`` (not saved: it depends on --fps).
+    timing: FrameTiming | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if self.duplicate is None:
             self.duplicate = np.zeros(len(self.detected), dtype=bool)
+        if self.frame_times is None:
+            self.frame_times = np.full(len(self.detected), np.nan)
+
+    def apply_timing(self, timing: FrameTiming) -> None:
+        self.timing = timing
+        self.fps = timing.fps
+
+    @property
+    def t(self) -> np.ndarray:
+        """Real seconds of each frame since the first."""
+        return self.timing.t if self.timing is not None else np.arange(self.n_frames) / self.fps
 
     @property
     def n_frames(self) -> int:
@@ -129,24 +176,30 @@ class PoseTrack:
                             image_xy=self.image_xy, world_xyz=self.world_xyz,
                             visibility=self.visibility, presence=self.presence,
                             detected=self.detected, candidates=self.candidates,
-                            duplicate=self.duplicate)
+                            duplicate=self.duplicate, frame_times=self.frame_times)
 
     @classmethod
     def load(cls, path: str | Path) -> "PoseTrack":
         d = np.load(path)
         return cls(float(d["fps"]), int(d["width"]), int(d["height"]), d["image_xy"],
                    d["world_xyz"], d["visibility"], d["presence"], d["detected"], d["candidates"],
-                   d["duplicate"] if "duplicate" in d.files else None)
+                   d["duplicate"] if "duplicate" in d.files else None,
+                   d["frame_times"] if "frame_times" in d.files else None)
 
 
 # A frame is a duplicate when the batter's region changed by less than this
-# (mean absolute grey-level difference, 0-255). Real movement, even slow, gives
-# several units; re-encoded copies give ~0-0.3.
+# (mean absolute grey-level difference, 0-255) ...
 DUPLICATE_DIFF_THRESHOLD = 0.5
+# ... and by less than this fraction of the largest change among nearby frames.
+# The relative test is what makes the rule work at any frame rate: at 240 fps a
+# batter standing still also changes very little between frames, but so do all
+# the neighbouring frames, whereas a repeated frame sits next to real changes.
+DUPLICATE_RELATIVE = 0.25
+DUPLICATE_NEIGHBOURS = 4
 
 
-class _DuplicateDetector:
-    """Flags frames that repeat the previous one.
+class _FrameDifference:
+    """Measures how much the batter's region changed since the previous frame.
 
     Slow-motion replays, frame-rate-converted uploads and some screen recordings
     repeat frames. A repeat looks like zero velocity followed by a double-size
@@ -155,26 +208,42 @@ class _DuplicateDetector:
     stance in an otherwise busy scene is judged on the batter alone.
     """
 
+    WORK_WIDTH = 480  # compare at reduced resolution; enough to see real motion, ignores fine noise
+
     def __init__(self):
         self.prev: np.ndarray | None = None
 
-    WORK_WIDTH = 480  # compare at reduced resolution; enough to see real motion, ignores fine noise
-
-    def is_duplicate(self, frame_bgr: np.ndarray, box: tuple[int, int, int, int] | None) -> bool:
+    def __call__(self, frame_bgr: np.ndarray, box: tuple[int, int, int, int] | None) -> float:
         h, w = frame_bgr.shape[:2]
         f = self.WORK_WIDTH / w
         grey = cv2.cvtColor(cv2.resize(frame_bgr, (self.WORK_WIDTH, max(1, int(h * f)))),
                             cv2.COLOR_BGR2GRAY).astype(np.float32)
         prev, self.prev = self.prev, grey
         if prev is None:
-            return False
+            return float("nan")
         # Crop both frames with the same box so only the batter's region is compared.
         if box:
             x0, y0, x1, y1 = (int(v * f) for v in box)
             a, b = grey[y0:y1, x0:x1], prev[y0:y1, x0:x1]
             if a.size >= 64:
                 grey, prev = a, b
-        return float(np.abs(grey - prev).mean()) < DUPLICATE_DIFF_THRESHOLD
+        return float(np.abs(grey - prev).mean())
+
+
+def classify_duplicates(diffs: np.ndarray) -> np.ndarray:
+    """Repeated frames: (almost) no change, while nearby frames do change."""
+    d = np.asarray(diffs, dtype=float)
+    n = len(d)
+    out = np.zeros(n, dtype=bool)
+    k = DUPLICATE_NEIGHBOURS
+    for i in range(n):
+        if not np.isfinite(d[i]) or d[i] >= DUPLICATE_DIFF_THRESHOLD:
+            continue
+        nb = np.concatenate([d[max(0, i - k):i], d[i + 1:i + 1 + k]])
+        nb = nb[np.isfinite(nb)]
+        if len(nb) and d[i] < DUPLICATE_RELATIVE * nb.max():
+            out[i] = True
+    return out
 
 
 def _bbox(xy: np.ndarray, width: int, height: int, pad: float = 0.25) -> tuple[int, int, int, int] | None:
@@ -311,6 +380,13 @@ def fix_leg_swaps(track: "PoseTrack") -> int:
     return fixes
 
 
+def _progress(done: int, total: int, t0: float) -> None:
+    pct = min(100.0, 100.0 * done / max(total, 1))
+    rate = done / max(time.time() - t0, 1e-6)
+    print(f"\r  tracking frame {done}/{total} ({pct:5.1f}%, {rate:4.1f} fps)",
+          end="", file=sys.stderr, flush=True)
+
+
 def track_video(
     info: VideoInfo,
     model_path: str | Path,
@@ -332,9 +408,10 @@ def track_video(
         min_tracking_confidence=min_tracking_confidence,
     )
     selector = _BatterSelector(info.fps, info.width, info.height, target_point)
-    dups = _DuplicateDetector()
+    frame_diff = _FrameDifference()
     last_box = None
-    rows_xy, rows_world, rows_vis, rows_pres, rows_det, rows_cand, rows_dup = [], [], [], [], [], [], []
+    rows_xy, rows_world, rows_vis, rows_pres, rows_det, rows_cand, rows_diff = [], [], [], [], [], [], []
+    stamps: list[float] = []
     nan_xy = np.full((L.NUM_LANDMARKS, 2), np.nan)
     nan_world = np.full((L.NUM_LANDMARKS, 3), np.nan)
     zeros = np.zeros(L.NUM_LANDMARKS)
@@ -350,17 +427,37 @@ def track_video(
         min_pose_presence_confidence=min_presence_confidence,
     )
     redetected = 0
-    with vision.PoseLandmarker.create_from_options(options) as landmarker, \
-            vision.PoseLandmarker.create_from_options(redetect_options) as redetector:
-        for i, frame in iter_frames(info.path):
-            # VIDEO mode needs strictly increasing integer-millisecond timestamps.
-            ts = max(int(round(i * 1000.0 / info.fps)), last_ts + 1)
+    slow_factor = info.playback_fps / info.true_fps if info.true_fps else 1.0  # file time -> real time
+    stack = contextlib.ExitStack()
+    try:
+        with _quiet_native_stderr():  # model loading prints a screenful of C++ log lines
+            landmarker = stack.enter_context(vision.PoseLandmarker.create_from_options(options))
+            redetector = stack.enter_context(vision.PoseLandmarker.create_from_options(redetect_options))
+    except BaseException:
+        stack.close()
+        raise
+    i = -1
+    with stack:
+        for i, frame, stamp in iter_frames_timed(info.path):
+            stamps.append(stamp)
+            # VIDEO mode needs strictly increasing integer-millisecond timestamps. Use the
+            # file's own timestamp when there is one (variable frame rate), else i / fps;
+            # above 1000 fps the +1 ms floor keeps them increasing.
+            # Real time, not file time: MediaPipe's landmark smoothing is tuned in real
+            # seconds, so a slow-motion file must not look 8x slower than it was.
+            ms = (stamp * 1000.0 * slow_factor if np.isfinite(stamp)
+                  else i * 1000.0 / info.fps)
+            ts = max(int(round(ms)), last_ts + 1)
             last_ts = ts
-            rows_dup.append(dups.is_duplicate(frame, last_box))
+            rows_diff.append(frame_diff(frame, last_box))
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             try:
-                result = landmarker.detect_for_video(image, ts)
+                if i == 0:
+                    with _quiet_native_stderr():  # first inference logs a harmless projection warning
+                        result = landmarker.detect_for_video(image, ts)
+                else:
+                    result = landmarker.detect_for_video(image, ts)
                 poses, worlds = result.pose_landmarks, result.pose_world_landmarks
             except Exception as exc:  # a corrupt frame should not end the run
                 log.warning("Pose detection failed on frame %d: %s", i, exc)
@@ -399,19 +496,19 @@ def track_video(
                 rows_det.append(True)
                 last_box = _bbox(rows_xy[-1], info.width, info.height)
 
-            if show_progress and (i % 30 == 0):
-                pct = min(100.0, 100.0 * (i + 1) / total)
-                rate = (i + 1) / max(time.time() - t0, 1e-6)
-                print(f"\r  tracking frame {i + 1}/{total} ({pct:5.1f}%, {rate:4.1f} fps)",
-                      end="", file=sys.stderr, flush=True)
-    if show_progress:
+            if show_progress and (i % 15 == 0):
+                _progress(i + 1, total, t0)
+        with _quiet_native_stderr():  # unloading the models logs too
+            stack.close()
+    if show_progress and i >= 0:
+        _progress(i + 1, i + 1, t0)  # the container's frame count is only an estimate
         print(file=sys.stderr)
 
     if not rows_det:
         raise AnalysisError("No frames could be decoded from the video.")
     track = PoseTrack(info.fps, info.width, info.height, np.stack(rows_xy), np.stack(rows_world),
                       np.stack(rows_vis), np.stack(rows_pres), np.array(rows_det), np.array(rows_cand),
-                      np.array(rows_dup))
+                      classify_duplicates(np.array(rows_diff)), np.array(stamps, dtype=float))
     if redetected:
         log.info("Recovered the batter in %d frame(s) by re-detecting from scratch.", redetected)
     if selector.rejected:

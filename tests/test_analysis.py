@@ -235,3 +235,86 @@ def test_selector_rejects_ghost_pose_and_far_jumps():
     # The batter is still picked out when they appear alongside both.
     choice = sel.choose([ghost, _fake_pose(300, 600, 640), _fake_pose(1060, 605, 640)])
     assert choice is not None and choice[0] == 2
+
+
+# --------------------------------------------------------------------------- #
+# Frame timing: any frame rate, variable frame rate, slow motion
+# --------------------------------------------------------------------------- #
+
+from baseball_thing.pose_tracker import classify_duplicates  # noqa: E402
+from baseball_thing.timing import resolve_timing  # noqa: E402
+
+
+def test_timing_constant_rate_keeps_exact_nominal_fps():
+    nominal = 30000 / 1001  # 29.97
+    stamps = np.round(np.arange(300) / nominal, 3)  # millisecond-rounded, as decoders report
+    tm = resolve_timing(stamps, nominal)
+    assert not tm.variable and tm.fps == nominal and tm.slowdown == 1
+    assert np.allclose(tm.t, np.arange(300) / nominal)
+
+
+@pytest.mark.parametrize("fps", [10.0, 60.0, 240.0, 960.0, 2000.0])
+def test_timing_any_constant_rate(fps):
+    tm = resolve_timing(np.arange(200) / fps, fps)
+    assert tm.fps == pytest.approx(fps) and not tm.variable
+
+
+def test_timing_variable_rate_uses_timestamps_and_slow_motion_rescales():
+    stamps = np.delete(np.arange(100) / 30.0, [10, 11, 40, 70])  # dropped frames
+    tm = resolve_timing(stamps, 30.0)
+    assert tm.variable and np.allclose(tm.t, stamps)
+    assert tm.min_fps == pytest.approx(10.0) and tm.max_fps == pytest.approx(30.0)
+    slow = resolve_timing(stamps, 30.0, true_fps=240.0)  # 240 fps capture played at 30
+    assert slow.slowdown == pytest.approx(8.0) and np.allclose(slow.t, stamps / 8)
+    cfr_slow = resolve_timing(np.arange(50) / 30.0, 30.0, true_fps=240.0)
+    assert cfr_slow.fps == 240.0 and np.allclose(cfr_slow.t, np.arange(50) / 240.0)
+
+
+def test_timing_without_timestamps_falls_back_to_nominal_rate():
+    tm = resolve_timing(np.full(40, np.nan), 25.0, n_frames=40)
+    assert len(tm.t) == 40 and tm.fps == 25.0 and not tm.timestamps_ok
+
+
+def test_derivative_with_uneven_frame_spacing():
+    t = np.delete(np.arange(200) / 60.0, [50, 51, 52, 120])  # a 4-frame and a 2-frame gap
+    window = sp.savgol_window(60.0, 0.09)
+    # Constant velocity: exact, however unevenly the frames are spaced.
+    assert np.allclose(sp.derivative(3.0 * t, 60.0, window, t), 3.0, atol=1e-9)
+    # Accelerating: close everywhere, including across the gaps.
+    v = sp.derivative(3.0 * t + 2.0 * t ** 2, 60.0, window, t)  # v = 3 + 4 t
+    assert np.allclose(v, 3.0 + 4.0 * t, rtol=0.02)
+    # Without the timestamps the gaps would be read as single frames: far too fast.
+    naive = sp.derivative(3.0 * t, 60.0, window)
+    assert naive.max() > 1.5 * 3.0
+
+
+def _subset(track: PoseTrack, keep: np.ndarray) -> PoseTrack:
+    return PoseTrack(track.fps, track.width, track.height, track.image_xy[keep], track.world_xyz[keep],
+                     track.visibility[keep], track.presence[keep], track.detected[keep],
+                     track.candidates[keep], track.duplicate[keep], track.frame_times[keep])
+
+
+def test_variable_frame_rate_swing_gives_the_same_speeds():
+    full = _synthetic_track()
+    full.frame_times = np.arange(N) / FPS
+    keep = np.ones(N, bool)
+    keep[::7] = False  # drop every 7th frame, as a struggling phone encoder does
+    track = _subset(full, keep)
+    track.apply_timing(resolve_timing(track.frame_times, FPS))
+    assert track.timing.variable
+    kin = compute_kinematics(track, "left", body_height_px=HEIGHT_PX)
+    window = detect_swing_window(kin, HEIGHT_PX)
+    assert abs(kin.t[window.contact] - CONTACT_T) < 0.01
+    calib = build_calibration(track.image_xy, batter_height_m=1.80)
+    m = summarize(kin, window, calib)
+    assert m["hand_speed"]["hands_midpoint"]["peak"]["px_s"] == pytest.approx(PEAK_HAND_PX_S, rel=0.03)
+    assert m["angular_velocity"]["hips"]["peak_deg_s"] == pytest.approx(HIP_OMEGA, rel=0.03)
+
+
+def test_duplicate_rule_works_at_any_frame_rate():
+    rng = np.random.default_rng(0)
+    still = 0.15 + 0.1 * rng.random(200)  # 240 fps, batter standing still: tiny changes everywhere
+    assert not classify_duplicates(still).any()
+    replay = np.tile([0.05, 6.0, 0.02, 7.0], 50)  # every other frame repeated
+    dup = classify_duplicates(replay)
+    assert dup[::2].all() and not dup[1::2].any()

@@ -58,14 +58,33 @@ def fill_gaps(x: np.ndarray, max_gap: int) -> np.ndarray:
     return x
 
 
-def _filter_runs(x: np.ndarray, window: int, fps: float, deriv: int) -> np.ndarray:
+def _filter_runs(x: np.ndarray, window: int, fps: float, deriv: int,
+                 t: np.ndarray | None = None) -> np.ndarray:
+    """Filter each NaN-free run of ``x``.
+
+    With ``t`` (per-frame times, for variable frame rate) the derivative uses the
+    chain rule, dx/dt = (dx/di) / (dt/di), both taken with the same filter. That
+    is exact for constant velocity however unevenly the frames are spaced, and
+    equals the ordinary derivative when they are evenly spaced.
+    """
     out = np.full_like(x, np.nan, dtype=float)
     for s, e in nan_runs(~np.isnan(x)):
         seg = x[s:e]
         n = len(seg)
         w = min(window, n if n % 2 else n - 1)
         order = polyorder_for(w)
-        if w > order:
+        if deriv and t is not None:
+            ts = t[s:e]
+            if w > order:
+                num = savgol_filter(seg, w, order, deriv=1)
+                den = savgol_filter(ts, w, order, deriv=1)
+            elif n >= 2:
+                num, den = np.gradient(seg), np.gradient(ts)
+            else:
+                continue
+            with np.errstate(divide="ignore", invalid="ignore"):
+                out[s:e] = np.where(den > 0, num / den, np.nan)
+        elif w > order:
             out[s:e] = savgol_filter(seg, w, order, deriv=deriv, delta=1.0 / fps)
         elif deriv == 0:
             out[s:e] = seg
@@ -91,9 +110,14 @@ def smooth(x: np.ndarray, fps: float, window: int) -> np.ndarray:
     return _apply_columns(x, lambda c: _filter_runs(c, window, fps, 0))
 
 
-def derivative(x: np.ndarray, fps: float, window: int) -> np.ndarray:
-    """Savitzky-Golay first derivative of ``x`` (N, ...) in units per second."""
-    return _apply_columns(x, lambda c: _filter_runs(c, window, fps, 1))
+def derivative(x: np.ndarray, fps: float, window: int, t: np.ndarray | None = None) -> np.ndarray:
+    """Savitzky-Golay first derivative of ``x`` (N, ...) in units per second.
+
+    Pass ``t`` (seconds per frame) when frames are unevenly spaced; otherwise
+    frames are taken to be exactly 1 / ``fps`` apart.
+    """
+    tt = None if t is None else np.asarray(t, dtype=float)
+    return _apply_columns(x, lambda c: _filter_runs(c, window, fps, 1, tt))
 
 
 def unwrap_deg(angle_deg: np.ndarray) -> np.ndarray:

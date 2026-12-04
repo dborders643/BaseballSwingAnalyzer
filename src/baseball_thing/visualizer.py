@@ -188,7 +188,7 @@ def render_annotated_video(
             _draw_hud(frame, i, kin, window, fmt, k, peak_speed, peak_sep)
             _legend(frame, kin.lead_side, kin.bat_tip is not None, k)
             writer.write(frame)
-            if show_progress and i % 30 == 0:
+            if show_progress and (i % 15 == 0 or i == track.n_frames - 1):
                 print(f"\r  rendering frame {i + 1}/{track.n_frames}", end="", file=sys.stderr, flush=True)
     finally:
         writer.release()
