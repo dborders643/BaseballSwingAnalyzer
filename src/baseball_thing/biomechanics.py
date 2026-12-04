@@ -139,6 +139,37 @@ def _hands_signal(lw: np.ndarray, rw: np.ndarray, lv: np.ndarray, rv: np.ndarray
     return pos, vel
 
 
+# Both hands hold the bat, so the wrists stay about a grip apart. How far apart they
+# look depends on the camera angle, so the limit is set per clip: this many times the
+# typical spacing in frames where both wrists are seen clearly (never below the floor).
+WRIST_SPLIT_FACTOR = 2.0
+WRIST_SPLIT_FLOOR_HEIGHTS = 0.12
+WRIST_CLEAR_CONFIDENCE = 0.8
+
+
+def _reject_split_wrists(xy: np.ndarray, world: np.ndarray, conf: np.ndarray, body_height_px: float) -> int:
+    """Blank (in place) a less-confident wrist placed implausibly far from the other one.
+
+    Near contact, motion blur often makes MediaPipe put one wrist on the shoulder or
+    helmet while the other is right; the confidence of the wrong one can still pass
+    the visibility threshold. Returns the number of frames changed.
+    """
+    lw, rw = L.LEFT_WRIST, L.RIGHT_WRIST
+    d = np.linalg.norm(xy[:, lw] - xy[:, rw], axis=1) / body_height_px
+    clear = np.isfinite(d) & (conf[:, lw] >= WRIST_CLEAR_CONFIDENCE) & (conf[:, rw] >= WRIST_CLEAR_CONFIDENCE)
+    if clear.sum() < 5:
+        return 0
+    limit = max(WRIST_SPLIT_FACTOR * float(np.median(d[clear])), WRIST_SPLIT_FLOOR_HEIGHTS)
+    changed = 0
+    for i in np.flatnonzero(np.isfinite(d) & (d > limit)):
+        weak = lw if conf[i, lw] < conf[i, rw] else rw
+        if conf[i, weak] < WRIST_CLEAR_CONFIDENCE:  # two clear wrists apart = a real one-hand release
+            xy[i, weak] = np.nan
+            world[i, weak] = np.nan
+            changed += 1
+    return changed
+
+
 def compute_kinematics(
     track: PoseTrack,
     lead_side: str,
@@ -169,6 +200,10 @@ def compute_kinematics(
         world_raw[dup] = np.nan
         longest = max((e - s for s, e in sp.nan_runs(dup)), default=0)
         max_gap = max(max_gap, longest + 1)
+    split = _reject_split_wrists(xy_raw, world_raw, track.confidence(), body_height_px)
+    if split:
+        warnings.append(f"In {split} frame(s) one wrist was placed far from the other hand on the bat "
+                        "(motion blur); that wrist was ignored there.")
     xy = sp.fill_gaps_nd(xy_raw, max_gap)
     world = sp.fill_gaps_nd(world_raw, max_gap)
     xy_s = sp.smooth(xy, fps, window)
@@ -343,6 +378,13 @@ def summarize(kin: Kinematics, window, calib: Calibration) -> dict:
         hand_speed[name] = {"average": units.speed(avg), "peak": units.speed(peak),
                             "peak_event": _event(k, t)}
 
+    # Frames inside the swing where the hands could not be seen (not interpolated).
+    gaps = [(a, b - 1) for a, b in sp.nan_runs(~np.isfinite(kin.hands_speed[s:e + 1]))]
+    gaps = [(s + a, s + b) for a, b in gaps]
+    hand_gaps = [{"start": _event(a, t), "end": _event(b, t), "frames": int(b - a + 1)} for a, b in gaps]
+    hp_frame = (hand_speed["hands_midpoint"]["peak_event"] or {}).get("frame")
+    peak_at_gap_edge = hp_frame is not None and any(a - 1 <= hp_frame <= b + 1 for a, b in gaps)
+
     # Angular velocity -----------------------------------------------------
     angular = {}
     for name, sig in (("hips", kin.hip_ang_vel), ("shoulders", kin.shoulder_ang_vel),
@@ -422,6 +464,7 @@ def summarize(kin: Kinematics, window, calib: Calibration) -> dict:
                    "foot_plant": _event(window.foot_plant, t), "peak_separation": _event(sep_peak_frame, t),
                    "contact_est": _event(contact, t), "finish": _event(e, t)},
         "hand_speed": hand_speed,
+        "hand_tracking_gaps": {"gaps": hand_gaps, "peak_next_to_gap": bool(peak_at_gap_edge)},
         "angular_velocity": {**angular, "rotation_source": kin.rotation_source,
                              "peak_sequence": sequence},
         "head_displacement": head,

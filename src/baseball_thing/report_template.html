@@ -317,20 +317,35 @@ function renderTiles() {
      document.createTextNode(" (+ = upward)")]));
 }
 
+// [start, end] index runs where arr is null, within [a, b].
+function nullRuns(arr, a, b) { const out = []; let st = null;
+  for (let i = a; i <= b + 1; i++) { const miss = i <= b && arr[i] == null;
+    if (miss && st == null) st = i; if (!miss && st != null) { out.push([st, i - 1]); st = null; } }
+  return out; }
+// Diagonal hatch for "no data" spans (texture + label, never colour alone).
+function hatchDefs(id) { return `<defs><pattern id="${id}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="var(--grid)" opacity=".35"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--axis)" stroke-width="1.5"/></pattern></defs>`; }
+
 // Hand-speed sparkline for the hero tile (swing window, contact marked).
 function sparkline() {
   const a = nearestIndex(W.start ?? T[0]), b = nearestIndex(W.end ?? T[T.length - 1]);
   const v = TS.hands.slice(a, b + 1).map(x => conv("speed", x));
   const hi = Math.max(...v.filter(x => x != null), 1e-9), w = 240, h = 56;
   const X = k => 2 + k / Math.max(v.length - 1, 1) * (w - 4), Y = x => h - 4 - x / hi * (h - 10);
-  let d = "", pen = false;
-  v.forEach((x, k) => { if (x == null) { pen = false; return; } d += (pen ? "L" : "M") + X(k).toFixed(1) + " " + Y(x).toFixed(1); pen = true; });
+  // Each tracked stretch is drawn (and filled) on its own; hidden-hand stretches are hatched, never bridged.
+  const runs = [], gaps = nullRuns(v, 0, v.length - 1);
+  let cur = null;
+  v.forEach((x, k) => { if (x == null) { cur = null; return; } if (!cur) runs.push(cur = []); cur.push(k); });
+  const line = r => r.map((k, n) => (n ? "L" : "M") + X(k).toFixed(1) + " " + Y(v[k]).toFixed(1)).join("");
   let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" preserveAspectRatio="none" aria-hidden="true" style="margin-top:14px;display:block">`;
-  s += `<path d="${d} L${X(v.length - 1)} ${h - 4} L${X(0)} ${h - 4}Z" fill="var(--s3)" opacity=".1"/>`;
-  s += `<path d="${d}" fill="none" stroke="var(--s3)" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`;
+  s += hatchDefs("spark-hatch");
+  for (const [g0, g1] of gaps) s += `<rect x="${X(Math.max(g0 - 0.5, 0))}" y="2" width="${X(Math.min(g1 + 0.5, v.length - 1)) - X(Math.max(g0 - 0.5, 0))}" height="${h - 6}" fill="url(#spark-hatch)"/>`;
+  for (const r of runs) {
+    if (r.length > 1) s += `<path d="${line(r)} L${X(r[r.length - 1])} ${h - 4} L${X(r[0])} ${h - 4}Z" fill="var(--s3)" opacity=".1"/>`;
+    s += `<path d="${line(r)}" fill="none" stroke="var(--s3)" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`;
+  }
   if (W.contact != null) { const k = nearestIndex(W.contact) - a; s += `<line x1="${X(k)}" x2="${X(k)}" y1="2" y2="${h - 4}" stroke="var(--axis)" vector-effect="non-scaling-stroke"/>`; }
   const box = el("div"); box.insertAdjacentHTML("afterbegin", s + "</svg>");
-  box.append(el("div", { class: "detail" }, "hand speed through the swing · line = contact"));
+  box.append(el("div", { class: "detail" }, "hand speed through the swing · line = contact" + (gaps.length ? " · hatched = hands hidden from camera" : "")));
   return box;
 }
 
@@ -455,6 +470,18 @@ function lineChart(cfg) {
     const xt = niceTicks(X0, X1, 6);
     for (const tv of xt.ticks) if (tv >= X0 && tv <= X1) s += `<text x="${x(tv)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--ink-2)">${tv.toFixed(xt.step < 0.1 ? 2 : 1)}s</text>`;
     s += `<line x1="${m.l}" x2="${w - m.r}" y1="${y(lo)}" y2="${y(lo)}" stroke="var(--axis)" stroke-width="1"/>`;
+    if (cfg.gapLabel && W.start != null) {
+      const ws = Math.max(i0, nearestIndex(W.start)), we = Math.min(i1, nearestIndex(W.end));
+      const all = T.map((_, i) => V.every(v => v[i] == null) ? null : 1);
+      const hid = `hatch-${cfg.title.replace(/\W+/g, "")}`;
+      const gs = nullRuns(all, ws, we);
+      if (gs.length) s += hatchDefs(hid);
+      for (const [g0, g1] of gs) {
+        const xa = x(T[Math.max(g0 - 1, 0)]), xb = x(T[Math.min(g1 + 1, T.length - 1)]);
+        s += `<rect x="${xa}" y="${m.t}" width="${xb - xa}" height="${H - m.t - m.b}" fill="url(#${hid})"><title>${esc(cfg.gapLabel)}</title></rect>
+          <text x="${(xa + xb) / 2}" y="${H - m.b - 6}" text-anchor="middle" font-size="11" fill="var(--ink-2)">${esc(cfg.gapLabel)}</text>`;
+      }
+    }
     const evs = [["foot plant", W.foot_plant], ["contact", W.contact]].filter(e => e[1] != null && e[1] >= X0 && e[1] <= X1);
     evs.forEach(([name, t], k) => { s += `<line x1="${x(t)}" x2="${x(t)}" y1="${m.t}" y2="${H - m.b}" stroke="var(--axis)" stroke-width="1"/>
       <text x="${x(t) + 4}" y="${m.t + 10 + 12 * k}" font-size="11" fill="var(--ink-2)">${name}</text>`; });
@@ -677,7 +704,7 @@ charts.push(lineChart({ title: "Hand speed", series: [
     { name: "lead wrist", color: "--s1", get: speedCfg("lead") },
     { name: "trail wrist", color: "--s2", get: speedCfg("trail") },
     { name: "hands", color: "--s3", get: speedCfg("hands") }],
-  unit: () => unit("speed"), digits: speedDigits, yMin: 0 }));
+  unit: () => unit("speed"), digits: speedDigits, yMin: 0, gapLabel: "hands hidden" }));
 charts.push(lineChart({ title: "Rotational speed", series: [
     { name: "hips", color: "--s1", get: () => TS.hip },
     { name: "torso", color: "--s2", get: () => TS.torso },

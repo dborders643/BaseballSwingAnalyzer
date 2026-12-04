@@ -52,7 +52,8 @@ def _quality_flags(report: dict, kin) -> list[dict]:
     if report["calibration"]["method"] == "none":
         flags.append({"level": "serious", "text": "No calibration: values are in pixels. Re-run with --height."})
     for note in report.get("notes", []):
-        if "LOW CONFIDENCE" in note or "lost the bat" in note or "cut off" in note or "slowed down" in note:
+        if "LOW CONFIDENCE" in note or "lost the bat" in note or "cut off" in note or "slowed down" in note \
+                or "Hands hidden" in note or "next to a stretch" in note:
             flags.append({"level": "warning", "text": note})
     return flags
 

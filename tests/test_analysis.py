@@ -318,3 +318,17 @@ def test_duplicate_rule_works_at_any_frame_rate():
     replay = np.tile([0.05, 6.0, 0.02, 7.0], 50)  # every other frame repeated
     dup = classify_duplicates(replay)
     assert dup[::2].all() and not dup[1::2].any()
+
+
+def test_misplaced_wrist_far_from_the_other_hand_is_ignored():
+    from baseball_thing.biomechanics import _reject_split_wrists
+    n = 40
+    xy = np.zeros((n, 33, 2)); world = np.zeros((n, 33, 3)); conf = np.ones((n, 33))
+    xy[:, L.LEFT_WRIST] = (500.0, 500.0)
+    xy[:, L.RIGHT_WRIST] = (560.0, 500.0)           # a grip apart: 0.075 body heights
+    xy[10, L.LEFT_WRIST] = (500.0, 300.0)           # blurred: put on the shoulder ...
+    conf[10, L.LEFT_WRIST] = 0.6                     # ... with middling confidence
+    xy[20, L.RIGHT_WRIST] = (800.0, 500.0)          # clearly seen one-hand release: kept
+    assert _reject_split_wrists(xy, world, conf, body_height_px=800.0) == 1
+    assert np.isnan(xy[10, L.LEFT_WRIST]).all() and np.isfinite(xy[10, L.RIGHT_WRIST]).all()
+    assert np.isfinite(xy[20]).all()

@@ -116,6 +116,23 @@ def build_parser() -> argparse.ArgumentParser:
 SLOW_MOTION_HAND_SPEED_HEIGHTS = 2.0
 
 
+def _hand_gap_notes(metrics: dict) -> list[str]:
+    """Explain blank stretches in the hand data (hands hidden or blurred, not dropped frames)."""
+    info = metrics.get("hand_tracking_gaps") or {}
+    gaps = info.get("gaps") or []
+    if not gaps:
+        return []
+    spans = ", ".join(f"{g['start']['time_s']:.2f}-{g['end']['time_s']:.2f} s" for g in gaps)
+    total = sum(g["frames"] for g in gaps)
+    out = [f"Hands hidden from the camera in {total} frame(s) of the swing ({spans}): MediaPipe could not "
+           "see the wrists (behind the body or blurred), so speed is left blank there rather than guessed. "
+           "A camera facing the batter's chest, a faster shutter and a higher frame rate reduce this."]
+    if info.get("peak_next_to_gap"):
+        out.append("Peak hand speed falls right next to a stretch where the hands are hidden, so the "
+                   "peak may be slightly under- or over-read.")
+    return out
+
+
 def _looks_slowed_down(metrics: dict, body_height_px: float, timing) -> str | None:
     """A warning when the swing is implausibly slow for real time (unflagged slow motion)."""
     if not body_height_px or abs(timing.slowdown - 1) > 0.01:
@@ -257,6 +274,9 @@ def run(args: argparse.Namespace) -> dict:
         "metrics": metrics,
         "notes": notes + window.notes + kin.warnings,
     }
+    for gap_note in _hand_gap_notes(metrics):
+        log.warning(gap_note)
+        notes.append(gap_note)
     slow = _looks_slowed_down(metrics, calib.body_height_px, timing)
     if slow:
         log.warning(slow)
