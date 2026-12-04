@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swing report: __TITLE__</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --hair: rgba(11,11,11,0.10); --wash: rgba(37,125,224,0.07);
+  --s1: #257de0; --s2: #f47230; --s3: #00b894;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --good-ink: #006c10; --accent: #257de0;
+  --radius: 14px; --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --hair: rgba(255,255,255,0.10); --wash: rgba(51,140,237,0.10);
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --good-ink: #53c556; --accent: #338ced;
+    --shadow: none;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --hair: rgba(255,255,255,0.10); --wash: rgba(51,140,237,0.10);
+  --s1: #338ced; --s2: #e76624; --s3: #00a888; --good-ink: #53c556; --accent: #338ced;
+  --shadow: none;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.wrap { max-width: 1240px; margin: 0 auto; padding: 28px 24px 64px; }
+header { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; justify-content: space-between; }
+h1 { font-size: 26px; font-weight: 650; margin: 0 0 6px; letter-spacing: -0.01em; }
+h2 { font-size: 15px; font-weight: 600; margin: 0; }
+.sub { color: var(--ink-2); font-size: 13px; }
+.meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip { border: 1px solid var(--hair); background: var(--surface); border-radius: 999px; padding: 3px 10px;
+  font-size: 12px; color: var(--ink-2); }
+.chip b { color: var(--ink); font-weight: 600; }
+.controls { display: flex; gap: 10px; align-items: center; }
+.seg { display: inline-flex; border: 1px solid var(--hair); border-radius: 10px; overflow: hidden; background: var(--surface); }
+.seg button { border: 0; background: transparent; color: var(--ink-2); padding: 7px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--hair); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+.seg button:disabled { opacity: .35; cursor: not-allowed; }
+.iconbtn { border: 1px solid var(--hair); background: var(--surface); color: var(--ink); border-radius: 10px;
+  padding: 7px 11px; font: inherit; font-size: 13px; cursor: pointer; }
+.flags { display: flex; flex-direction: column; gap: 6px; margin: 18px 0 4px; }
+.flag { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; color: var(--ink); }
+.flag .ico { flex: none; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 11px; font-weight: 700; color: #fff; margin-top: 1px; }
+.flag.good .ico { background: var(--good); }
+.flag.warning .ico { background: var(--warning); color: #0b0b0b; }
+.flag.serious .ico { background: var(--serious); color: #0b0b0b; }
+.flag .lvl { font-weight: 600; margin-right: 4px; }
+.grid { display: grid; gap: 16px; margin-top: 16px; }
+.card { background: var(--surface); border: 1px solid var(--hair); border-radius: var(--radius); box-shadow: var(--shadow); padding: 18px 20px; min-width: 0; }
+.card-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+.tiles { grid-template-columns: 1.35fr repeat(4, 1fr); }
+.tile .label { color: var(--ink-2); font-size: 13px; }
+.tile .value { font-size: 30px; font-weight: 600; letter-spacing: -0.01em; margin-top: 4px; }
+.tile .value small { font-size: 14px; font-weight: 500; color: var(--ink-2); margin-left: 4px; }
+.tile .detail { color: var(--ink-2); font-size: 12.5px; margin-top: 6px; }
+.tile .detail b { color: var(--ink); font-weight: 600; }
+.hero { grid-row: span 2; display: flex; flex-direction: column; justify-content: space-between; }
+.hero .value { font-size: 64px; font-weight: 650; line-height: 1; margin-top: 10px; }
+.hero .value small { font-size: 20px; }
+.meter { height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; margin-top: 8px; }
+.meter > i { display: block; height: 100%; background: var(--s3); border-radius: 4px; }
+.hero .bars { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; }
+.hero .bar-row { display: grid; grid-template-columns: 88px 1fr 72px; gap: 10px; align-items: center; font-size: 12.5px; color: var(--ink-2); }
+.hero .bar-row span:last-child { text-align: right; color: var(--ink); font-variant-numeric: tabular-nums; }
+.two { grid-template-columns: 1.55fr 1fr; }
+.charts { grid-template-columns: 1fr 1fr; }
+video { width: 100%; border-radius: 10px; background: #000; display: block; max-height: 520px; }
+.vbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-top: 10px; }
+.readout { font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.readout b { color: var(--ink); }
+.phase { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600; letter-spacing: .02em; background: var(--grid); color: var(--ink); }
+.novideo { padding: 40px; text-align: center; color: var(--ink-2); border: 1px dashed var(--axis); border-radius: 10px; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }
+.plot { position: relative; }
+.plot svg { display: block; width: 100%; overflow: visible; }
+.plot svg:focus { outline: none; }
+.plot svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--hair);
+  box-shadow: 0 6px 20px rgba(0,0,0,.12); border-radius: 10px; padding: 8px 10px; font-size: 12px; min-width: 150px;
+  opacity: 0; transition: opacity .08s; z-index: 5; }
+.tip .th { color: var(--ink-2); margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+.tip .tr { display: flex; align-items: center; gap: 8px; }
+.tip .tr i { width: 12px; height: 2px; border-radius: 1px; }
+.tip .tr b { font-variant-numeric: tabular-nums; font-weight: 650; color: var(--ink); }
+.tip .tr span { color: var(--ink-2); }
+.toggle { border: 0; background: none; color: var(--ink-2); font: inherit; font-size: 12px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.dtable { max-height: 260px; overflow: auto; margin-top: 10px; border-top: 1px solid var(--grid); }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--grid); }
+th { color: var(--ink-2); font-weight: 500; font-size: 12px; position: sticky; top: 0; background: var(--surface); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.cat td { padding-top: 16px; font-weight: 600; border-bottom: 1px solid var(--axis); }
+.seq-verdict { display: flex; gap: 10px; align-items: flex-start; margin-top: 10px; font-size: 13px; }
+details { margin-top: 16px; }
+summary { cursor: pointer; font-weight: 600; }
+.lim p, .lim li { color: var(--ink-2); font-size: 13px; }
+.lim h3 { font-size: 13px; margin: 14px 0 4px; }
+footer { color: var(--ink-2); font-size: 12px; margin-top: 28px; }
+@media (max-width: 1000px) { .tiles { grid-template-columns: repeat(2, 1fr); } .hero { grid-column: span 2; grid-row: auto; }
+  .two, .charts { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="sub">Swing report</div>
+      <h1 id="title"></h1>
+      <div class="meta" id="meta"></div>
+    </div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Units" id="units">
+        <button data-u="imperial">mph · in</button><button data-u="metric">m/s · cm</button><button data-u="px">pixels</button>
+      </div>
+      <button class="iconbtn" id="theme" title="Toggle light/dark">◐ Theme</button>
+    </div>
+  </header>
+
+  <div class="flags" id="flags"></div>
+
+  <section class="grid tiles" id="tiles"></section>
+
+  <section class="grid two">
+    <div class="card">
+      <div class="card-h"><h2>Annotated swing</h2><span class="sub">Click any chart to jump the video there</span></div>
+      <div id="videoBox"></div>
+    </div>
+    <div class="card">
+      <div class="card-h"><h2>Kinematic sequence</h2><span class="sub">When each segment peaks</span></div>
+      <div class="plot" id="seq"></div>
+      <div id="seqVerdict"></div>
+      <div class="sub" style="margin-top:10px">An efficient swing transfers energy from the ground up: peak rotation in the hips, then the torso, then the shoulders, then peak hand speed.</div>
+    </div>
+  </section>
+
+  <section class="grid charts" id="charts"></section>
+
+  <section class="grid">
+    <div class="card">
+      <div class="card-h"><h2>All metrics</h2><span class="sub">Averages over the swing window; peaks and maxima with the time they occur</span></div>
+      <div style="overflow:auto"><table id="mtable"></table></div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-top:16px">
+    <details>
+      <summary>How these numbers are measured, and their limits</summary>
+      <div class="lim" id="lim"></div>
+    </details>
+  </section>
+
+  <footer id="foot"></footer>
+</div>
+
+<script id="report-data" type="application/json">/*__REPORT_DATA__*/null</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("report-data").textContent);
+const TS = D.ts, T = TS.t, FPS = D.fps, W = D.window, M = D.metrics;
+const MPP = D.calibration.meters_per_px;
+const state = { units: MPP ? D.default_units : "px", playhead: null };
+const charts = [];
+
+// ---------- helpers ----------
+const $ = (s, r = document) => r.querySelector(s);
+const el = (tag, attrs = {}, text) => { const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (text != null) e.textContent = text; return e; };
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const UNITS = {
+  imperial: { speed: ["mph", 2.23693629], dist: ["in", 39.3700787] },
+  metric:   { speed: ["m/s", 1], dist: ["cm", 100] },
+  px:       { speed: ["px/s", null], dist: ["px", null] },
+};
+const unit = kind => UNITS[state.units][kind][0];
+const conv = (kind, px) => { if (px == null || !isFinite(px)) return null; const f = UNITS[state.units][kind][1];
+  return f == null ? px : px * MPP * f; };
+const fmt = (v, d = 1) => v == null || !isFinite(v) ? "–" :
+  Number(v).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtT = t => t == null ? "–" : t.toFixed(3) + " s";
+const qSpeed = q => q ? (state.units === "imperial" ? q.mph : state.units === "metric" ? q.m_s : q.px_s) : null;
+const qDist = q => q ? (state.units === "imperial" ? q.in : state.units === "metric" ? q.cm : q.px) : null;
+const speedDigits = () => state.units === "px" ? 0 : 1;
+const distDigits = () => state.units === "px" ? 0 : 1;
+function phaseAt(t) {
+  if (W.start == null) return "";
+  if (t < W.start) return "STANCE"; if (t > W.end) return "FINISH";
+  if (W.contact != null && t > W.contact) return "FOLLOW-THROUGH";
+  if (W.foot_plant != null && t < W.foot_plant) return "LOAD / STRIDE";
+  return "SWING";
+}
+function nearestIndex(t) { let lo = 0, hi = T.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (T[mid] < t) lo = mid; else hi = mid; }
+  return Math.abs(T[lo] - t) <= Math.abs(T[hi] - t) ? lo : hi; }
+function niceTicks(lo, hi, n = 5) {
+  if (!(hi > lo)) { hi = lo + 1; }
+  const raw = (hi - lo) / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(k => k * mag).find(s => s >= raw);
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10));
+  return { ticks: out, step };
+}
+const tickFmt = v => Math.abs(v) >= 10000 ? (v / 1000).toLocaleString() + "K" : v.toLocaleString(undefined, { maximumFractionDigits: 2 });
+
+// ---------- header ----------
+$("#title").textContent = D.title;
+(function meta() {
+  const c = D.calibration, v = D.video, b = D.batter;
+  const items = [
+    ["Bats", b.bats + (b.handedness_source === "auto-detected" ? " (auto)" : "")],
+    ["Frame rate", fmt(v.fps, 0) + " fps"],
+    ["Swing window", W.start != null ? `${W.start.toFixed(2)}–${W.end.toFixed(2)} s` : "–"],
+    ["Calibration", c.method === "batter_height" ? `batter height ${fmt(c.batter_height_m / 0.0254, 0)} in`
+                   : c.method === "reference_line" ? "reference line" : "none (pixels)"],
+    ["Analyzed", new Date(D.generated_at).toLocaleString()],
+  ];
+  const m = $("#meta");
+  for (const [k, val] of items) { const ch = el("span", { class: "chip" }); ch.append(k + " "); ch.append(el("b", {}, val)); m.append(ch); }
+})();
+(function flags() {
+  const box = $("#flags"), names = { good: "OK", warning: "Note", serious: "Check" }, icons = { good: "✓", warning: "!", serious: "!" };
+  for (const f of D.flags) {
+    const row = el("div", { class: "flag " + f.level });
+    row.append(el("span", { class: "ico", "aria-hidden": "true" }, icons[f.level]));
+    const txt = el("div"); txt.append(el("span", { class: "lvl" }, names[f.level])); txt.append(f.text); row.append(txt);
+    box.append(row);
+  }
+})();
+
+// ---------- units / theme controls ----------
+(function controls() {
+  const seg = $("#units");
+  for (const b of seg.querySelectorAll("button")) {
+    if (!MPP && b.dataset.u !== "px") b.disabled = true;
+    b.addEventListener("click", () => { state.units = b.dataset.u; renderAll(); });
+  }
+  $("#theme").addEventListener("click", () => {
+    const root = document.documentElement, dark = getComputedStyle(root).colorScheme === "dark";
+    root.setAttribute("data-theme", dark ? "light" : "dark"); renderAll();
+  });
+})();
+
+// ---------- summary tiles ----------
+function tile(label, value, u, detailNodes, cls = "") {
+  const t = el("div", { class: "card tile " + cls });
+  t.append(el("div", { class: "label" }, label));
+  const v = el("div", { class: "value" }, value); if (u) v.append(el("small", {}, u)); t.append(v);
+  if (detailNodes) { const d = el("div", { class: "detail" }); for (const n of detailNodes) d.append(n); t.append(d); }
+  return t;
+}
+const B = s => el("b", {}, s);
+function renderTiles() {
+  const box = $("#tiles"); box.replaceChildren();
+  const hs = M.hand_speed, av = M.angular_velocity, sep = M.hip_shoulder_separation;
+  const st = M.stride, hd = M.head_displacement, bp = M.bat_path.hands;
+  // Hero: peak hand speed with lead / trail / average comparison bars.
+  const peak = qSpeed(hs.hands_midpoint.peak);
+  const hero = el("div", { class: "card tile hero" });
+  const top = el("div");
+  top.append(el("div", { class: "label" }, "Peak hand speed"));
+  const v = el("div", { class: "value" }, fmt(peak, speedDigits())); v.append(el("small", {}, unit("speed"))); top.append(v);
+  const pe = hs.hands_midpoint.peak_event;
+  top.append(el("div", { class: "detail" }, pe ? `at ${fmtT(pe.time_s)} · ${phaseAt(pe.time_s).toLowerCase()}` : ""));
+  top.append(sparkline());
+  hero.append(top);
+  const bars = el("div", { class: "bars" });
+  const items = [["Lead wrist", qSpeed(hs.lead_wrist.peak)], ["Trail wrist", qSpeed(hs.trail_wrist.peak)],
+                 ["Swing avg.", qSpeed(hs.hands_midpoint.average)]];
+  const maxv = Math.max(...items.map(i => i[1] || 0), 1e-9);
+  for (const [name, val] of items) {
+    const r = el("div", { class: "bar-row" });
+    r.append(el("span", {}, name));
+    const m = el("div", { class: "meter" }); const fill = el("i"); fill.style.width = (100 * (val || 0) / maxv) + "%"; m.append(fill);
+    r.append(m); r.append(el("span", {}, `${fmt(val, speedDigits())} ${unit("speed")}`)); bars.append(r);
+  }
+  hero.append(bars); box.append(hero);
+
+  const rot = (name, key) => tile(`Peak ${name} rotation`, fmt(av[key].peak_deg_s, 0), "°/s",
+    [document.createTextNode("avg "), B(fmt(av[key].average_deg_s, 0) + " °/s"),
+     document.createTextNode(av[key].peak_event ? ` · at ${fmtT(av[key].peak_event.time_s)}` : "")]);
+  box.append(rot("hip", "hips"), rot("torso", "torso"), rot("shoulder", "shoulders"));
+
+  const at = sep.at_key_frames;
+  box.append(tile("Peak hip–shoulder separation", fmt(sep.peak_deg, 1), "°",
+    [document.createTextNode("foot plant "), B(at.foot_plant ? fmt(at.foot_plant.deg, 0) + "°" : "–"),
+     document.createTextNode(" · contact "), B(at.contact_est ? fmt(at.contact_est.deg, 0) + "°" : "–")]));
+  box.append(tile("Max stride length", fmt(qDist(st.max_stride_length), distDigits()), unit("dist"),
+    [B(fmt(st.max_stride_pct_height, 0) + "%"), document.createTextNode(" of height · "),
+     B("+" + fmt(qDist(st.stride_increase), distDigits()) + " " + unit("dist")), document.createTextNode(" vs stance")]));
+  box.append(tile("Max head movement", fmt(qDist(hd.max_total), distDigits()), unit("dist"),
+    [document.createTextNode("horiz. "), B(fmt(qDist(hd.max_horizontal), distDigits())),
+     document.createTextNode(" · vert. "), B(fmt(qDist(hd.max_vertical), distDigits()))]));
+  const loadT = W.contact != null && W.start != null ? (W.contact - W.start) * 1000 : null;
+  box.append(tile("Load to contact", fmt(loadT, 0), "ms",
+    [document.createTextNode("swing start "), B(fmtT(W.start)), document.createTextNode(" → contact "), B(fmtT(W.contact))]));
+  box.append(tile("Hand path length", fmt(qDist(bp.arc_length), distDigits()), unit("dist"),
+    [document.createTextNode("attack angle "), B(bp.attack_angle_deg == null ? "–" : fmt(bp.attack_angle_deg, 0) + "°"),
+     document.createTextNode(" (+ = upward)")]));
+}
+
+// Hand-speed sparkline for the hero tile (swing window, contact marked).
+function sparkline() {
+  const a = nearestIndex(W.start ?? T[0]), b = nearestIndex(W.end ?? T[T.length - 1]);
+  const v = TS.hands.slice(a, b + 1).map(x => conv("speed", x));
+  const hi = Math.max(...v.filter(x => x != null), 1e-9), w = 240, h = 56;
+  const X = k => 2 + k / Math.max(v.length - 1, 1) * (w - 4), Y = x => h - 4 - x / hi * (h - 10);
+  let d = "", pen = false;
+  v.forEach((x, k) => { if (x == null) { pen = false; return; } d += (pen ? "L" : "M") + X(k).toFixed(1) + " " + Y(x).toFixed(1); pen = true; });
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" preserveAspectRatio="none" aria-hidden="true" style="margin-top:14px;display:block">`;
+  s += `<path d="${d} L${X(v.length - 1)} ${h - 4} L${X(0)} ${h - 4}Z" fill="var(--s3)" opacity=".1"/>`;
+  s += `<path d="${d}" fill="none" stroke="var(--s3)" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`;
+  if (W.contact != null) { const k = nearestIndex(W.contact) - a; s += `<line x1="${X(k)}" x2="${X(k)}" y1="2" y2="${h - 4}" stroke="var(--axis)" vector-effect="non-scaling-stroke"/>`; }
+  const box = el("div"); box.insertAdjacentHTML("afterbegin", s + "</svg>");
+  box.append(el("div", { class: "detail" }, "hand speed through the swing · line = contact"));
+  return box;
+}
+
+// ---------- video ----------
+let video = null;
+function buildVideo() {
+  const box = $("#videoBox");
+  if (!D.video_file) { box.append(el("div", { class: "novideo" }, "No annotated video (the analysis was run with --no-video).")); return; }
+  video = el("video", { controls: "", muted: "", playsinline: "", preload: "auto" });
+  video.src = encodeURI(D.video_file);
+  video.addEventListener("error", () => { box.replaceChildren(el("div", { class: "novideo" },
+    `Couldn't load ${D.video_file}. Keep this report in the same folder as the video.`)); video = null; });
+  box.append(video);
+  const bar = el("div", { class: "vbar" });
+  const speeds = el("div", { class: "seg", role: "group", "aria-label": "Playback speed" });
+  for (const r of [0.1, 0.25, 0.5, 1]) {
+    const b = el("button", { "aria-pressed": r === 0.25 ? "true" : "false" }, r + "×");
+    b.addEventListener("click", () => { video.playbackRate = r; for (const x of speeds.children) x.setAttribute("aria-pressed", x === b ? "true" : "false"); });
+    speeds.append(b);
+  }
+  const step = el("div", { class: "seg", role: "group", "aria-label": "Frame step" });
+  const mk = (label, fn, title) => { const b = el("button", { title }, label); b.addEventListener("click", fn); step.append(b); };
+  mk("◀ frame", () => stepFrame(-1), "Previous frame (,)");
+  mk("contact", () => seek(W.contact ?? 0), "Jump to estimated contact");
+  mk("frame ▶", () => stepFrame(1), "Next frame (.)");
+  const ro = el("div", { class: "readout", id: "readout" });
+  bar.append(speeds, step, ro); box.append(bar);
+  video.addEventListener("loadedmetadata", () => { video.playbackRate = 0.25; seek(W.start ?? 0); });
+  const tick = () => { updatePlayhead(video.currentTime); if (!video.paused) requestAnimationFrame(tick); };
+  video.addEventListener("play", () => requestAnimationFrame(tick));
+  video.addEventListener("seeked", () => updatePlayhead(video.currentTime));
+  document.addEventListener("keydown", e => {
+    if (e.target.closest && e.target.closest("input,textarea,svg")) return;
+    if (e.key === ",") stepFrame(-1); if (e.key === ".") stepFrame(1);
+  });
+}
+// Video times are aimed at the middle of a frame so rounding never lands on the neighbour.
+function seek(t) { if (!video) return; video.pause(); video.currentTime = Math.max(0, t + 0.5 / FPS); updatePlayhead(t + 0.5 / FPS); }
+function stepFrame(d) { if (!video) return; const i = nearestIndex(video.currentTime - 0.5 / FPS) + d;
+  seek(T[Math.max(0, Math.min(T.length - 1, i))]); }
+function updatePlayhead(tVideo) {
+  const i = nearestIndex(tVideo - 0.5 / FPS); const t = T[i]; state.playhead = t;
+  for (const c of charts) c.setPlayhead && c.setPlayhead(t, i);
+  const ro = $("#readout");
+  if (ro) {
+    ro.replaceChildren();
+    ro.append("t "); ro.append(B(t.toFixed(3) + " s")); ro.append(`  frame ${i}  `);
+    const p = el("span", { class: "phase" }, phaseAt(t)); ro.append(p);
+    const hs = conv("speed", TS.hands[i]);
+    ro.append(`  hands `); ro.append(B(fmt(hs, speedDigits()) + " " + unit("speed")));
+    ro.append(`  sep. `); ro.append(B(fmt(TS.sep[i], 0) + "°"));
+  }
+}
+
+// ---------- line chart ----------
+const XPAD = 0.35;
+const X0 = Math.max(T[0], (W.start ?? T[0]) - XPAD), X1 = Math.min(T[T.length - 1], (W.end ?? T[T.length - 1]) + XPAD);
+function lineChart(cfg) {
+  const card = el("div", { class: "card" });
+  const head = el("div", { class: "card-h" }); head.append(el("h2", {}, cfg.title));
+  const tbtn = el("button", { class: "toggle" }, "Show table"); head.append(tbtn); card.append(head);
+  const legend = el("div", { class: "legend" });
+  if (cfg.series.length > 1) for (const s of cfg.series) {
+    const sp = el("span"); const k = el("i"); k.style.background = `var(${s.color})`; sp.append(k, s.name); legend.append(sp);
+  }
+  card.append(legend);
+  const plot = el("div", { class: "plot" }); card.append(plot);
+  const tip = el("div", { class: "tip" }); plot.append(tip);
+  const tableBox = el("div", { class: "dtable" }); tableBox.hidden = true; card.append(tableBox);
+  tbtn.addEventListener("click", () => { tableBox.hidden = !tableBox.hidden; tbtn.textContent = tableBox.hidden ? "Show table" : "Hide table"; if (!tableBox.hidden) fillTable(); });
+  if (cfg.note) card.append(el("div", { class: "sub", style: "margin-top:8px" }, cfg.note));
+
+  const H = 230, m = { l: 48, r: 92, t: 14, b: 28 };
+  let geo = null;
+  const i0 = nearestIndex(X0), i1 = nearestIndex(X1);
+  const vals = () => cfg.series.map(s => s.get().map(v => v == null ? null : v));
+
+  function fillTable() {
+    const V = vals(), tb = el("table"), hr = el("tr");
+    hr.append(el("th", {}, "t (s)"), el("th", {}, "phase"));
+    for (const s of cfg.series) hr.append(el("th", { class: "num" }, `${s.name} (${cfg.unit()})`));
+    tb.append(hr);
+    for (let i = nearestIndex(W.start ?? X0); i <= nearestIndex(W.end ?? X1); i++) {
+      const r = el("tr"); r.append(el("td", { class: "num" }, T[i].toFixed(3)), el("td", {}, phaseAt(T[i])));
+      for (const v of V) r.append(el("td", { class: "num" }, fmt(v[i], cfg.digits())));
+      tb.append(r);
+    }
+    tableBox.replaceChildren(tb);
+  }
+
+  function render() {
+    const w = plot.clientWidth || 560, V = vals();
+    let lo = cfg.yMin ?? Infinity, hi = -Infinity;
+    for (const v of V) for (let i = i0; i <= i1; i++) if (v[i] != null) { hi = Math.max(hi, v[i]); if (cfg.yMin == null) lo = Math.min(lo, v[i]); }
+    if (!isFinite(hi)) { hi = 1; lo = 0; }
+    if (cfg.yMin == null) lo = Math.min(lo, 0);
+    const { ticks } = niceTicks(lo, hi * 1.05, 4);
+    lo = Math.min(lo, ticks[0]); hi = Math.max(hi * 1.05, ticks[ticks.length - 1]);
+    const x = t => m.l + (t - X0) / (X1 - X0) * (w - m.l - m.r);
+    const y = v => m.t + (1 - (v - lo) / (hi - lo)) * (H - m.t - m.b);
+    geo = { x, y, w, V };
+    let s = `<svg viewBox="0 0 ${w} ${H}" height="${H}" tabindex="0" role="img" aria-label="${esc(cfg.title)} chart; use arrow keys to inspect values">`;
+    if (W.start != null) s += `<rect x="${x(Math.max(W.start, X0))}" y="${m.t}" width="${x(Math.min(W.end, X1)) - x(Math.max(W.start, X0))}" height="${H - m.t - m.b}" fill="var(--wash)"/>`;
+    for (const tv of ticks) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${y(tv)}" y2="${y(tv)}" stroke="var(--grid)" stroke-width="1"/>
+      <text x="${m.l - 8}" y="${y(tv) + 4}" text-anchor="end" font-size="11" fill="var(--ink-2)" style="font-variant-numeric:tabular-nums">${tickFmt(tv)}</text>`;
+    const xt = niceTicks(X0, X1, 6);
+    for (const tv of xt.ticks) if (tv >= X0 && tv <= X1) s += `<text x="${x(tv)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--ink-2)">${tv.toFixed(xt.step < 0.1 ? 2 : 1)}s</text>`;
+    s += `<line x1="${m.l}" x2="${w - m.r}" y1="${y(lo)}" y2="${y(lo)}" stroke="var(--axis)" stroke-width="1"/>`;
+    const evs = [["foot plant", W.foot_plant], ["contact", W.contact]].filter(e => e[1] != null && e[1] >= X0 && e[1] <= X1);
+    evs.forEach(([name, t], k) => { s += `<line x1="${x(t)}" x2="${x(t)}" y1="${m.t}" y2="${H - m.b}" stroke="var(--axis)" stroke-width="1"/>
+      <text x="${x(t) + 4}" y="${m.t + 10 + 12 * k}" font-size="11" fill="var(--ink-2)">${name}</text>`; });
+    const ends = [];
+    cfg.series.forEach((ser, k) => {
+      let d = "", pen = false, last = null;
+      for (let i = i0; i <= i1; i++) { const v = V[k][i];
+        if (v == null) { pen = false; continue; }
+        d += (pen ? "L" : "M") + x(T[i]).toFixed(1) + " " + y(v).toFixed(1); pen = true; last = i; }
+      s += `<path d="${d}" fill="none" style="stroke:var(${ser.color})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+      if (last != null) ends.push({ name: ser.name, x: x(T[last]), y: y(V[k][last]) });
+    });
+    // Direct end labels with leader lines; nudged apart so they never collide.
+    ends.sort((a, b) => a.y - b.y); let prev = -Infinity;
+    for (const e of ends) { e.ly = Math.max(e.y, prev + 13); prev = e.ly; }
+    const over = prev - (H - m.b); if (over > 0) for (const e of ends) e.ly -= over;
+    for (const e of ends) {
+      const lx = w - m.r + 10;
+      s += `<line x1="${e.x + 2}" y1="${e.y}" x2="${lx - 3}" y2="${e.ly}" stroke="var(--axis)" stroke-width="1"/>`;
+      s += `<text x="${lx}" y="${e.ly + 4}" font-size="11" fill="var(--ink)">${esc(e.name)}</text>`;
+    }
+    s += `<line class="ph" x1="0" x2="0" y1="${m.t}" y2="${H - m.b}" stroke="var(--ink)" stroke-width="1" opacity="0"/>`;
+    s += `<g class="xh" opacity="0"><line x1="0" x2="0" y1="${m.t}" y2="${H - m.b}" stroke="var(--ink-2)" stroke-width="1"/>`;
+    cfg.series.forEach(ser => s += `<circle r="4" style="fill:var(${ser.color})" stroke="var(--surface)" stroke-width="2"/>`);
+    s += `</g><rect class="hit" x="${m.l}" y="${m.t}" width="${w - m.l - m.r}" height="${H - m.t - m.b}" fill="transparent" style="cursor:crosshair"/></svg>`;
+    plot.querySelector("svg")?.remove(); plot.insertAdjacentHTML("afterbegin", s);
+    const svg = plot.querySelector("svg"), hit = svg.querySelector(".hit");
+    let cur = null;
+    const show = i => {
+      cur = Math.max(i0, Math.min(i1, i)); const g = svg.querySelector(".xh"), px = x(T[cur]);
+      g.setAttribute("opacity", 1); g.querySelector("line").setAttribute("x1", px); g.querySelector("line").setAttribute("x2", px);
+      g.querySelectorAll("circle").forEach((c, k) => { const v = V[k][cur]; c.setAttribute("cx", px); c.setAttribute("cy", v == null ? -99 : y(v)); });
+      tip.replaceChildren(el("div", { class: "th" }, `${T[cur].toFixed(3)} s · ${phaseAt(T[cur]).toLowerCase()}`));
+      cfg.series.forEach((ser, k) => { const r = el("div", { class: "tr" }); const key = el("i"); key.style.background = `var(${ser.color})`;
+        r.append(key, el("b", {}, `${fmt(V[k][cur], cfg.digits())} ${cfg.unit()}`), el("span", {}, ser.name)); tip.append(r); });
+      const pw = plot.clientWidth, left = px / w * pw;
+      tip.style.left = (left > pw * 0.6 ? left - tip.offsetWidth - 14 : left + 14) + "px"; tip.style.top = "8px"; tip.style.opacity = 1;
+    };
+    const hide = () => { svg.querySelector(".xh").setAttribute("opacity", 0); tip.style.opacity = 0; };
+    const toIndex = ev => { const r = svg.getBoundingClientRect(); const px = (ev.clientX - r.left) * w / r.width;
+      return nearestIndex(X0 + (px - m.l) / (w - m.l - m.r) * (X1 - X0)); };
+    svg.addEventListener("pointerdown", ev => ev.preventDefault());  // mouse clicks don't take keyboard focus
+    hit.addEventListener("pointermove", ev => show(toIndex(ev)));
+    hit.addEventListener("pointerleave", hide);
+    hit.addEventListener("click", ev => seek(T[toIndex(ev)]));
+    svg.addEventListener("focus", () => show(cur ?? nearestIndex(W.contact ?? X0)));
+    svg.addEventListener("blur", hide);
+    svg.addEventListener("keydown", ev => {
+      if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") { ev.preventDefault(); show((cur ?? i0) + (ev.key === "ArrowRight" ? 1 : -1)); }
+      if (ev.key === "Enter") seek(T[cur ?? i0]);
+    });
+    if (state.playhead != null) api.setPlayhead(state.playhead);
+    if (!tableBox.hidden) fillTable();
+  }
+  const api = {
+    card, render,
+    setPlayhead(t) { if (!geo) return; const ln = plot.querySelector(".ph"); if (!ln) return;
+      const inside = t >= X0 && t <= X1; ln.setAttribute("opacity", inside ? 0.55 : 0);
+      if (inside) { ln.setAttribute("x1", geo.x(t)); ln.setAttribute("x2", geo.x(t)); } },
+  };
+  return api;
+}
+
+// ---------- hand path (x-y) ----------
+function pathChart() {
+  const card = el("div", { class: "card" });
+  const head = el("div", { class: "card-h" }); head.append(el("h2", {}, "Hand path (launch to finish)"));
+  head.append(el("span", { class: "sub" }, "as seen by the camera"));
+  card.append(head);
+  const hasTip = !!TS.tip_x;
+  if (hasTip) { const lg = el("div", { class: "legend" });
+    for (const [n, c] of [["hands", "--s1"], ["bat tip", "--s2"]]) { const sp = el("span"); const k = el("i"); k.style.background = `var(${c})`; sp.append(k, n); lg.append(sp); }
+    card.append(lg); }
+  const plot = el("div", { class: "plot" }); card.append(plot);
+  const tip = el("div", { class: "tip" }); plot.append(tip);
+  card.append(el("div", { class: "sub", style: "margin-top:8px" }, "Filled dot = estimated contact. Hover for time; click to jump the video."));
+  const a = nearestIndex(W.launch ?? X0), b = nearestIndex(W.end ?? X1);
+  let geo = null;
+  function render() {
+    const w = plot.clientWidth || 520, H = 300, pad = 34;
+    const sets = [[TS.path_x, TS.path_y, "--s1"]]; if (hasTip) sets.push([TS.tip_x, TS.tip_y, "--s2"]);
+    const pts = sets.map(([X, Y]) => { const o = []; for (let i = a; i <= b; i++) if (X[i] != null && Y[i] != null)
+      o.push({ i, x: conv("dist", X[i]), y: -conv("dist", Y[i]) }); return o; });
+    const all = pts.flat(); if (!all.length) { plot.insertAdjacentHTML("afterbegin", "<div class='sub'>No hand path.</div>"); return; }
+    let xmin = Math.min(...all.map(p => p.x)), xmax = Math.max(...all.map(p => p.x));
+    let ymin = Math.min(...all.map(p => p.y)), ymax = Math.max(...all.map(p => p.y));
+    const span = Math.max(xmax - xmin, (ymax - ymin) * (w - 2 * pad) / (H - 2 * pad), 1e-6);
+    const cx = (xmin + xmax) / 2, cy = (ymin + ymax) / 2, k = (w - 2 * pad) / span;
+    const X = v => w / 2 + (v - cx) * k, Y = v => H / 2 - (v - cy) * k;
+    geo = { X, Y, pts };
+    let s = `<svg viewBox="0 0 ${w} ${H}" height="${H}" role="img" aria-label="Hand path">`;
+    const gx = niceTicks(cx - (w / 2) / k, cx + (w / 2) / k, 6), gy = niceTicks(cy - (H / 2) / k, cy + (H / 2) / k, 4);
+    for (const v of gx.ticks) s += `<line x1="${X(v)}" x2="${X(v)}" y1="0" y2="${H}" stroke="var(--grid)"/><text x="${X(v) + 3}" y="${H - 4}" font-size="10" fill="var(--ink-2)">${tickFmt(v)}</text>`;
+    for (const v of gy.ticks) s += `<line x1="0" x2="${w}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="3" y="${Y(v) - 3}" font-size="10" fill="var(--ink-2)">${tickFmt(v)}</text>`;
+    s += `<text x="${w - 4}" y="12" text-anchor="end" font-size="11" fill="var(--ink-2)">${unit("dist")} · up is up</text>`;
+    pts.forEach((p, j) => {
+      if (!p.length) return;
+      s += `<path d="${p.map((q, n) => (n ? "L" : "M") + X(q.x).toFixed(1) + " " + Y(q.y).toFixed(1)).join("")}" fill="none" style="stroke:var(${sets[j][2]})" stroke-width="2" stroke-linejoin="round"/>`;
+      s += `<circle cx="${X(p[0].x)}" cy="${Y(p[0].y)}" r="4" fill="var(--surface)" style="stroke:var(${sets[j][2]})" stroke-width="2"/>`;
+      const c = p.find(q => T[q.i] >= (W.contact ?? Infinity) - 1e-9);
+      if (c) s += `<circle cx="${X(c.x)}" cy="${Y(c.y)}" r="5" style="fill:var(${sets[j][2]})" stroke="var(--surface)" stroke-width="2"/>`;
+    });
+    s += `<circle class="ph" r="5" fill="var(--ink)" stroke="var(--surface)" stroke-width="2" opacity="0"/>`;
+    s += `<circle class="hv" r="5" fill="none" stroke="var(--ink)" stroke-width="1.5" opacity="0"/>`;
+    s += `<rect class="hit" x="0" y="0" width="${w}" height="${H}" fill="transparent"/></svg>`;
+    plot.querySelector("svg")?.remove(); plot.insertAdjacentHTML("afterbegin", s);
+    const svg = plot.querySelector("svg"), hit = svg.querySelector(".hit"), hv = svg.querySelector(".hv");
+    const nearest = ev => { const r = svg.getBoundingClientRect(); const mx = (ev.clientX - r.left) * w / r.width, my = (ev.clientY - r.top) * H / r.height;
+      let best = null, bd = Infinity; for (const q of pts[0]) { const d = (X(q.x) - mx) ** 2 + (Y(q.y) - my) ** 2; if (d < bd) { bd = d; best = q; } } return best; };
+    hit.addEventListener("pointermove", ev => { const q = nearest(ev); if (!q) return;
+      hv.setAttribute("cx", X(q.x)); hv.setAttribute("cy", Y(q.y)); hv.setAttribute("opacity", 1);
+      tip.replaceChildren(el("div", { class: "th" }, `${T[q.i].toFixed(3)} s · ${phaseAt(T[q.i]).toLowerCase()}`));
+      const r = el("div", { class: "tr" }); r.append(el("b", {}, `${fmt(conv("speed", TS.hands[q.i]), speedDigits())} ${unit("speed")}`), el("span", {}, "hand speed")); tip.append(r);
+      const px = X(q.x) / w * plot.clientWidth; tip.style.left = (px > plot.clientWidth * 0.6 ? px - tip.offsetWidth - 14 : px + 14) + "px";
+      tip.style.top = (Y(q.y) / H * plot.clientHeight) + "px"; tip.style.opacity = 1; });
+    hit.addEventListener("pointerleave", () => { hv.setAttribute("opacity", 0); tip.style.opacity = 0; });
+    hit.addEventListener("click", ev => { const q = nearest(ev); if (q) seek(T[q.i]); });
+    if (state.playhead != null) api.setPlayhead(state.playhead);
+  }
+  const api = { card, render, setPlayhead(t, i) { if (!geo) return; const c = plot.querySelector(".ph"); if (!c) return;
+    const q = geo.pts[0].find(p => p.i === i); c.setAttribute("opacity", q ? 1 : 0);
+    if (q) { c.setAttribute("cx", geo.X(q.x)); c.setAttribute("cy", geo.Y(q.y)); } } };
+  return api;
+}
+
+// ---------- kinematic sequence ----------
+function renderSequence() {
+  const av = M.angular_velocity, hs = M.hand_speed.hands_midpoint;
+  const segs = [["Hips", av.hips.peak_event], ["Torso", av.torso.peak_event], ["Shoulders", av.shoulders.peak_event], ["Hands", hs.peak_event]]
+    .filter(s => s[1]).map(([n, e]) => ({ n, t: e.time_s }));
+  const box = $("#seq"); box.replaceChildren();
+  if (!segs.length) return;
+  const w = box.clientWidth || 380, H = 54 * segs.length + 34, ml = 84, mr = 64;
+  const ref = W.contact ?? segs[segs.length - 1].t;
+  const tmin = Math.min(...segs.map(s => s.t), ref) - 0.05, tmax = Math.max(...segs.map(s => s.t), ref) + 0.05;
+  const x = t => ml + (t - tmin) / (tmax - tmin) * (w - ml - mr);
+  let s = `<svg viewBox="0 0 ${w} ${H}" height="${H}" role="img" aria-label="Kinematic sequence timing">`;
+  s += `<line x1="${x(ref)}" x2="${x(ref)}" y1="6" y2="${H - 22}" stroke="var(--axis)"/><text x="${x(ref)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="var(--ink-2)">contact</text>`;
+  segs.forEach((g, k) => {
+    const yy = 24 + k * 54;
+    s += `<text x="0" y="${yy + 4}" font-size="12.5" fill="var(--ink)">${esc(g.n)}</text>`;
+    s += `<line x1="${ml}" x2="${w - mr}" y1="${yy}" y2="${yy}" stroke="var(--grid)"/>`;
+    s += `<line x1="${x(Math.min(g.t, ref))}" x2="${x(Math.max(g.t, ref))}" y1="${yy}" y2="${yy}" stroke="var(--s1)" stroke-width="2" opacity=".35"/>`;
+    s += `<circle cx="${x(g.t)}" cy="${yy}" r="6" fill="var(--s1)" stroke="var(--surface)" stroke-width="2"/>`;
+    const ms = Math.round((g.t - ref) * 1000);
+    s += `<text x="${w - mr + 8}" y="${yy + 4}" font-size="12" fill="var(--ink-2)" style="font-variant-numeric:tabular-nums">${ms > 0 ? "+" : ""}${ms} ms</text>`;
+  });
+  box.insertAdjacentHTML("afterbegin", s + "</svg>");
+  // Verdict
+  const frame = 1 / FPS + 1e-9, ideal = ["Hips", "Torso", "Shoulders", "Hands"].filter(n => segs.some(g => g.n === n));
+  const byTime = [...segs].sort((a, b) => a.t - b.t);
+  const spread = byTime[byTime.length - 1].t - byTime[0].t;
+  let level, text;
+  if (spread <= 2 * frame) { level = "warning"; text = `All peaks fall within ${Math.round(spread * 1000)} ms (${Math.round(spread * FPS)} frame(s)); the order can't be resolved at ${Math.round(FPS)} fps.`; }
+  else {
+    const bad = []; for (let k = 1; k < ideal.length; k++) { const a = segs.find(g => g.n === ideal[k - 1]), b = segs.find(g => g.n === ideal[k]);
+      if (b.t + frame < a.t) bad.push(`${ideal[k]} peaked before ${ideal[k - 1].toLowerCase()}`); }
+    if (!bad.length) { level = "good"; text = "Peaks follow the ideal proximal-to-distal order (hips → torso → shoulders → hands)."; }
+    else { level = "serious"; text = "Out of order: " + bad.join("; ") + "."; }
+  }
+  const v = $("#seqVerdict"); v.replaceChildren();
+  const row = el("div", { class: "flag seq-verdict " + level });
+  row.append(el("span", { class: "ico", "aria-hidden": "true" }, level === "good" ? "✓" : "!"));
+  const t = el("div"); t.append(el("span", { class: "lvl" }, level === "good" ? "Good" : level === "warning" ? "Note" : "Check"), text); row.append(t);
+  v.append(row);
+}
+
+// ---------- metrics table ----------
+function renderTable() {
+  const tb = $("#mtable"); tb.replaceChildren();
+  const hr = el("tr"); for (const [h, c] of [["Metric", ""], ["Value", "num"], ["Unit", ""], ["Raw pixels", "num"], ["When", "num"]]) hr.append(el("th", { class: c }, h));
+  const thead = el("thead"); thead.append(hr); tb.append(thead);
+  const body = el("tbody"); let cat = null;
+  for (const r of D.rows) {
+    if (r.category !== cat) { cat = r.category; const c = el("tr", { class: "cat" }); const td = el("td", { colspan: 5 }, cat); c.append(td); body.append(c); }
+    let val, u;
+    if (!r.unit_px) { val = r.value_si; u = r.unit_si; }
+    else if (state.units === "imperial") { val = r.value_us; u = r.unit_us; }
+    else if (state.units === "metric") { val = r.value_si; u = r.unit_si; }
+    else { val = r.value_px; u = r.unit_px; }
+    const tr = el("tr");
+    tr.append(el("td", {}, r.metric.charAt(0).toUpperCase() + r.metric.slice(1)), el("td", { class: "num" }, fmt(val, u === "px" || u === "px/s" ? 0 : 1)),
+      el("td", {}, u || ""), el("td", { class: "num" }, r.unit_px ? `${fmt(r.value_px, 0)} ${r.unit_px}` : ""),
+      el("td", { class: "num" }, r.time_s != null ? r.time_s.toFixed(3) + " s" : ""));
+    body.append(tr);
+  }
+  tb.append(body);
+}
+
+// ---------- limitations ----------
+(function limits() {
+  const box = $("#lim"); const p = (t) => box.append(el("p", {}, t)); const h = (t) => box.append(el("h3", {}, t));
+  h("Method");
+  p(`Body landmarks come from MediaPipe Pose (${D.processing.model} model), smoothed with a ${D.processing.smoothing} filter. Linear speeds and distances are measured in the image plane and scaled by the calibration. Rotation angles use MediaPipe's 3D world landmarks. The swing window (${W.method}) runs from load/stride onset to the end of trunk rotation. Contact is estimated as the peak of hand speed while the trunk is rotating.`);
+  h("Single-camera limits");
+  const ul = el("ul");
+  for (const t of [
+    "Motion toward or away from the camera is invisible to the image-plane measurements, so they read low: about 13% low at 30° off-plane, 29% at 45°.",
+    "Rotation angles rely on depth estimated from a single image. Trends and timing are dependable; absolute values can be 10–20° / 20–30% off a motion-capture lab. Compare a hitter with himself, filmed the same way.",
+    "At low frame rates the fastest moments fall between frames, and motion blur lowers wrist confidence. Peaks read low.",
+    "Camera motion (panning, zooming, hand-held shake) is read as body motion. Use a tripod.",
+  ]) ul.append(el("li", {}, t));
+  box.append(ul);
+  h("Recommended filming setup");
+  const ul2 = el("ul");
+  for (const t of ["120–240 fps (phone slow-mo), shutter 1/1000 s or faster in bright light.",
+    "Tripod, face-on (perpendicular to the pitcher–catcher line, facing the batter's chest), lens at hip height, 4–6 m away.",
+    "Whole body in frame, including the stride and follow-through; no one standing near the batter.",
+    "Pass the batter's height (--height), or place an object of known length in the batter's plane (--ref-line)."]) ul2.append(el("li", {}, t));
+  box.append(ul2);
+  if (D.notes.length) { h("Notes from this analysis"); const ul3 = el("ul"); for (const n of D.notes) ul3.append(el("li", {}, n)); box.append(ul3); }
+})();
+$("#foot").textContent = `Generated ${new Date(D.generated_at).toLocaleString()} · ${D.title} · ${D.quality.frames} frames · batter tracked in ${Math.round(D.quality.detection_rate * 100)}% of frames`;
+
+// ---------- assemble ----------
+const chartBox = $("#charts");
+const speedCfg = (k) => () => TS[k].map(v => conv("speed", v));
+const distCfg = (k) => () => TS[k].map(v => conv("dist", v));
+charts.push(lineChart({ title: "Hand speed", series: [
+    { name: "lead wrist", color: "--s1", get: speedCfg("lead") },
+    { name: "trail wrist", color: "--s2", get: speedCfg("trail") },
+    { name: "hands", color: "--s3", get: speedCfg("hands") }],
+  unit: () => unit("speed"), digits: speedDigits, yMin: 0 }));
+charts.push(lineChart({ title: "Rotational speed", series: [
+    { name: "hips", color: "--s1", get: () => TS.hip },
+    { name: "torso", color: "--s2", get: () => TS.torso },
+    { name: "shoulders", color: "--s3", get: () => TS.sh }],
+  unit: () => "°/s", digits: () => 0, yMin: 0, note: "Absolute angular velocity about the vertical axis (3D landmarks)." }));
+charts.push(lineChart({ title: "Hip–shoulder separation", series: [{ name: "separation", color: "--s1", get: () => TS.sep }],
+  unit: () => "°", digits: () => 1, yMin: 0, note: "Angle between the hip line and the shoulder line (X-factor)." }));
+charts.push(lineChart({ title: "Head movement from stance", series: [
+    { name: "horizontal", color: "--s1", get: distCfg("head_dx") },
+    { name: "vertical (+down)", color: "--s2", get: distCfg("head_dy") }],
+  unit: () => unit("dist"), digits: distDigits, note: "Head = nose and ears, relative to the start of the swing window." }));
+charts.push(lineChart({ title: "Foot spread (stride)", series: [{ name: "ankle distance", color: "--s1", get: distCfg("stride") }],
+  unit: () => unit("dist"), digits: distDigits, yMin: 0 }));
+charts.push(pathChart());
+for (const c of charts) chartBox.append(c.card);
+
+buildVideo();
+function renderAll() {
+  for (const b of $("#units").querySelectorAll("button")) b.setAttribute("aria-pressed", b.dataset.u === state.units ? "true" : "false");
+  renderTiles(); renderSequence(); renderTable();
+  for (const c of charts) c.render();
+  if (state.playhead != null) updatePlayhead(state.playhead + 0.5 / FPS);
+}
+renderAll();
+let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(renderAll, 120); });
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderAll);
+</script>
+</body>
+</html>

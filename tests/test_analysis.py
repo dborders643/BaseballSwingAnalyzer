@@ -179,3 +179,31 @@ def test_follow_through_hand_burst_is_not_mistaken_for_contact():
     kin = compute_kinematics(track, "left", body_height_px=HEIGHT_PX)
     window = detect_swing_window(kin, HEIGHT_PX)
     assert abs(window.contact / FPS - CONTACT_T) < 0.02
+
+
+def test_html_report_is_self_contained(tmp_path):
+    import json
+    import re
+
+    from baseball_thing.html_report import write_html_report
+    from baseball_thing.report import flatten
+
+    track = _synthetic_track()
+    calib = build_calibration(track.image_xy, batter_height_m=1.80)
+    kin = compute_kinematics(track, "left", body_height_px=calib.body_height_px)
+    window = detect_swing_window(kin, calib.body_height_px)
+    metrics = summarize(kin, window, calib)
+    report = {"generated_at": "2026-01-01T00:00:00+00:00",
+              "video": {"path": "clips/a<b>&\"c.mp4", "fps": FPS, "width": 1920, "height": 1080},
+              "batter": {"bats": "R", "handedness_source": "R"}, "calibration": calib.to_dict(),
+              "tracking_quality": track.quality_report(0.5), "processing": {"model": "full", "smoothing": "x"},
+              "metrics": metrics, "notes": ["x</script><script>alert(1)</script>"]}
+    out = write_html_report(report, flatten(metrics), kin, window, calib, tmp_path / "r.html", None)
+    html = out.read_text()
+    data = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html, re.S).group(1)
+    payload = json.loads(data)  # data block is valid JSON and wasn't cut short by the file name
+    assert payload["title"] == 'a<b>&"c.mp4'
+    assert payload["notes"] == ["x</script><script>alert(1)</script>"]
+    assert payload["metrics"]["hand_speed"]["hands_midpoint"]["peak"]["px_s"] > 0
+    assert "a&lt;b&gt;&amp;&quot;c.mp4</title>" in html  # title is escaped
+    assert html.count("</script>") == 2  # only the two real script tags close

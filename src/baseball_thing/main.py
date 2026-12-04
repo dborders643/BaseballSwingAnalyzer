@@ -105,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--no-video", action="store_true", help="skip the annotated video")
     g.add_argument("--no-charts", action="store_true", help="skip the charts")
     g.add_argument("--trail-seconds", type=float, default=0.25, help="length of the bright bat-path trail")
+    g.add_argument("--open", action="store_true", help="open the HTML report in your browser when done")
     g.add_argument("-q", "--quiet", action="store_true", help="less console output")
     return p
 
@@ -265,10 +266,37 @@ def run(args: argparse.Namespace) -> dict:
             units=args.units, visibility_threshold=args.visibility_threshold,
             trail_seconds=args.trail_seconds, show_progress=progress)
 
+    # 9. Interactive HTML report (double-click to open) ------------------------
+    from .html_report import write_html_report
+    video_file = out_dir / f"{video.stem}_annotated.mp4"
+    paths["report"] = write_html_report(report, rows, kin, window, calib, out_dir / f"{video.stem}_report.html",
+                                        video_file.name if video_file.exists() else None, args.units)
+
     print("Outputs:")
     for k, v in paths.items():
         print(f"  {k:17s} {v}")
+    print(f"\nOpen the report: double-click {paths['report'].name} in {out_dir}"
+          + ("" if args.open else "  (or re-run with --open)"))
+    if args.open:
+        open_in_browser(paths["report"])
     return report
+
+
+def open_in_browser(path: Path) -> None:
+    """Open a file in the default browser; on WSL, use the Windows browser."""
+    import platform
+    import shutil
+    import subprocess
+    import webbrowser
+    try:
+        if "microsoft" in platform.release().lower() and shutil.which("wslpath"):
+            win = subprocess.run(["wslpath", "-w", str(path.resolve())], capture_output=True, text=True,
+                                 check=True).stdout.strip()
+            subprocess.run(["explorer.exe", win], check=False)  # explorer returns 1 even on success
+        else:
+            webbrowser.open(path.resolve().as_uri())
+    except (OSError, subprocess.CalledProcessError) as exc:
+        log.warning("Could not open the report automatically (%s); open %s by hand.", exc, path)
 
 
 def main(argv: list[str] | None = None) -> int:

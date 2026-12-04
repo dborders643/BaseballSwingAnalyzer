@@ -51,6 +51,7 @@ Run `uv run baseball-thing --help` for all options. These are the useful ones:
 | `--smooth-seconds` | Savitzky–Golay window (default 0.09 s) |
 | `--rotation-source 3d\|2d` | 3D world landmarks (any view) or image-plane angles (overhead camera only) |
 | `--bat-tip-roi X,Y,W,H\|select` | optional bat-tip tracking extension |
+| `--open` | open the HTML report in your browser when the analysis finishes |
 
 ## Outputs
 
@@ -58,6 +59,7 @@ Written to `output/<video name>/` (or `-o DIR`):
 
 | File | Contents |
 | --- | --- |
+| **`<name>_report.html`** | **the interactive report: double-click to open in a browser** (see below) |
 | `<name>_annotated.mp4` | skeleton (lead side orange, trail side blue), hand-path trail, HUD with live hand speed, hip–shoulder separation and swing phase |
 | `swing_metrics.csv` | one row per metric: SI value, US value, raw pixels, frame and time of peaks |
 | `swing_metrics.json` | the same, nested, plus video info, calibration, tracking quality, swing events and notes |
@@ -67,6 +69,23 @@ Written to `output/<video name>/` (or `-o DIR`):
 | `pose_track.npz` | cached raw landmarks (`--reuse-tracking` skips re-tracking) |
 
 A summary table is also printed to the console.
+
+### The HTML report
+
+`<name>_report.html` is a single file that works offline. From Windows, open the `output\<name>` folder in
+Explorer (`explorer.exe output/<name>` from WSL) and double-click it, or add `--open` to the command. It shows:
+
+- summary tiles: peak hand speed (with lead/trail wrist and swing average), peak and average hip, torso and
+  shoulder rotation, peak hip–shoulder separation, max stride, max head movement, load-to-contact time and
+  hand-path length with attack angle;
+- the annotated video with slow-motion (0.1×–1×) and frame stepping (`,` and `.` keys), synced to the charts.
+  Click any chart to jump the video to that moment;
+- the kinematic sequence (when hips, torso, shoulders and hands peak relative to contact) with a verdict;
+- interactive charts: hand speed, rotational speed, separation, head movement, foot spread and hand path. Hover
+  for values, or use the "Show table" toggle;
+- every metric in one table, a units switch (mph/in, m/s/cm, pixels), light/dark theme, and data-quality flags.
+
+Keep the report in the same folder as `<name>_annotated.mp4`; it plays the video from there.
 
 ## Pipeline
 
