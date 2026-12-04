@@ -1,0 +1,28 @@
+[project]
+name = "baseball-thing"
+version = "0.1.0"
+description = "Single-camera baseball swing analysis with MediaPipe Pose and OpenCV"
+readme = "README.md"
+authors = [
+    { name = "Davis", email = "dsborders@anderson.edu" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "mediapipe>=1.3.0",
+    "numpy>=2.5.5",
+    "opencv-contrib-python>=5.1.0.95",
+    "scipy>=1.18.1",
+]
+
+[project.scripts]
+baseball-thing = "baseball_thing:main"
+
+[build-system]
+requires = ["uv_build>=0.12.17,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

@@ -1,0 +1,119 @@
+"""Self-contained HTML swing report (double-click to open in any browser).
+
+The page shows summary tiles (averages and peaks), the annotated video with
+frame stepping and slow-motion, interactive charts synced to the video, the
+kinematic sequence, the hand path, the full metrics table and data-quality
+notes. Everything is inlined (no internet needed); only the annotated video is
+referenced by relative path, so keep the report next to it.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from importlib import resources
+from pathlib import Path
+
+import numpy as np
+
+from .report import Row
+
+
+def _series(x: np.ndarray, nd: int = 2) -> list:
+    """JSON-friendly list: NaN -> None, rounded."""
+    return [None if not math.isfinite(v) else round(float(v), nd) for v in np.asarray(x, dtype=float)]
+
+
+def _quality_flags(report: dict, kin) -> list[dict]:
+    """Status flags shown at the top of the report: {level: good|warning|serious, text}."""
+    flags = []
+    fps = report["video"]["fps"]
+    q = report["tracking_quality"]
+    eff = q.get("effective_fps", fps)
+    if eff < 100:
+        flags.append({"level": "warning", "text": f"Effective frame rate {eff:.0f} fps: peaks are under-read. "
+                                                  "Film at 120-240 fps for reliable speeds."})
+    else:
+        flags.append({"level": "good", "text": f"{eff:.0f} fps: adequate for swing speeds."})
+    if q.get("duplicate_frames", 0) > 0.1 * q["frames"]:
+        flags.append({"level": "warning", "text": f"{q['duplicate_frames']} repeated frames were interpolated "
+                                                  "(slow-motion replay or frame-rate conversion)."})
+    det = q["detection_rate"]
+    flags.append({"level": "good" if det >= 0.9 else "serious",
+                  "text": f"Batter tracked in {det * 100:.0f}% of frames."})
+    if report["calibration"]["method"] == "none":
+        flags.append({"level": "serious", "text": "No calibration: values are in pixels. Re-run with --height."})
+    for note in report.get("notes", []):
+        if "LOW CONFIDENCE" in note or "lost the bat" in note or "cut off" in note:
+            flags.append({"level": "warning", "text": note})
+    return flags
+
+
+def build_payload(report: dict, rows: list[Row], kin, window, calib, video_file: str | None,
+                  units: str) -> dict:
+    s, e = window.start, window.end
+    n0 = max(3, int(round(0.1 * kin.fps)))
+    with np.errstate(all="ignore"):
+        head0 = np.nanmedian(kin.head[s:s + n0], axis=0)
+    launch = window.foot_plant if window.foot_plant is not None else s
+    path0 = kin.hands[launch]
+
+    def t(frame):
+        return None if frame is None else round(float(kin.t[frame]), 4)
+
+    ts = {
+        "t": _series(kin.t, 4),
+        "hands": _series(kin.hands_speed, 1),
+        "lead": _series(kin.lead_wrist_speed, 1),
+        "trail": _series(kin.trail_wrist_speed, 1),
+        "hip": _series(np.abs(kin.hip_ang_vel), 1),
+        "sh": _series(np.abs(kin.shoulder_ang_vel), 1),
+        "torso": _series(np.abs(kin.torso_ang_vel), 1),
+        "sep": _series(kin.separation, 2),
+        "head_dx": _series(kin.head[:, 0] - head0[0], 2),
+        "head_dy": _series(kin.head[:, 1] - head0[1], 2),
+        "path_x": _series(kin.hands[:, 0] - path0[0], 2),
+        "path_y": _series(kin.hands[:, 1] - path0[1], 2),
+        "stride": _series(kin.stride_px, 2),
+    }
+    if kin.bat_tip is not None:
+        ts["tip_x"] = _series(kin.bat_tip[:, 0] - path0[0], 2)
+        ts["tip_y"] = _series(kin.bat_tip[:, 1] - path0[1], 2)
+
+    return {
+        "title": Path(report["video"]["path"]).name,
+        "generated_at": report["generated_at"],
+        "video_file": video_file,
+        "video": report["video"],
+        "batter": report["batter"],
+        "calibration": report["calibration"],
+        "quality": report["tracking_quality"],
+        "processing": report["processing"],
+        "metrics": report["metrics"],
+        "rows": [r.__dict__ for r in rows],
+        "notes": report.get("notes", []),
+        "flags": _quality_flags(report, kin),
+        "window": {"start": t(s), "end": t(e), "contact": t(window.contact), "foot_plant": t(window.foot_plant),
+                   "stride_start": t(window.stride_start), "launch": t(launch), "method": window.method},
+        "fps": kin.fps,
+        "default_units": units if calib.calibrated else "px",
+        "ts": ts,
+    }
+
+
+def write_html_report(report: dict, rows: list[Row], kin, window, calib, out_path: str | Path,
+                      video_file: str | None, units: str = "imperial") -> Path:
+    payload = build_payload(report, rows, kin, window, calib, video_file, units)
+    data = json.dumps(payload, allow_nan=False, separators=(",", ":"))
+    data = data.replace("</", "<\\/")  # never let data close the <script> element
+    template = resources.files(__package__).joinpath("report_template.html").read_text(encoding="utf-8")
+    html = template.replace("/*__REPORT_DATA__*/null", data, 1)
+    html = html.replace("__TITLE__", _html_escape(payload["title"]), 1)
+    out_path = Path(out_path)
+    out_path.write_text(html, encoding="utf-8")
+    return out_path
+
+
+def _html_escape(s: str) -> str:
+    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))

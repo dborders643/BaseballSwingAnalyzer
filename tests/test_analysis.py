@@ -1,0 +1,181 @@
+"""Tests on synthetic data with known answers (no video or model download needed)."""
+
+import numpy as np
+import pytest
+
+from baseball_thing import landmarks as L
+from baseball_thing import signal_processing as sp
+from baseball_thing.biomechanics import compute_kinematics, summarize
+from baseball_thing.calibration import (SEGMENT_CHAIN_FRACTION, build_calibration,
+                                        estimate_body_height_px, parse_length)
+from baseball_thing.pose_tracker import PoseTrack
+from baseball_thing.swing_window import detect_swing_window, infer_lead_side
+
+FPS = 240.0
+N = 480
+HEIGHT_PX = 800.0
+
+
+# --------------------------------------------------------------------------- #
+# Units and signal processing
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("text, metres", [
+    ("73in", 73 * 0.0254), ("73", 73 * 0.0254), ("185cm", 1.85), ("1.85m", 1.85),
+    ("6'1\"", 73 * 0.0254), ("6'1", 73 * 0.0254), ("6ft1in", 73 * 0.0254), ("6ft", 72 * 0.0254),
+    ("34 in", 34 * 0.0254),
+])
+def test_parse_length(text, metres):
+    assert parse_length(text) == pytest.approx(metres)
+
+
+def test_parse_length_rejects_garbage():
+    with pytest.raises(ValueError):
+        parse_length("tall")
+
+
+def test_fill_gaps_only_bridges_short_interior_gaps():
+    x = np.arange(20, dtype=float)
+    x[3:5] = np.nan      # short gap -> filled
+    x[10:16] = np.nan    # long gap -> stays NaN
+    x[0] = np.nan        # edge -> stays NaN
+    out = sp.fill_gaps(x, max_gap=3)
+    assert out[3] == pytest.approx(3) and out[4] == pytest.approx(4)
+    assert np.isnan(out[10:16]).all() and np.isnan(out[0])
+
+
+def test_savgol_derivative_recovers_velocity_and_respects_gaps():
+    t = np.arange(200) / FPS
+    x = 3.0 * t + np.random.default_rng(0).normal(0, 0.001, t.size)
+    x[90:110] = np.nan
+    v = sp.derivative(x, FPS, sp.savgol_window(FPS, 0.07))
+    good = np.isfinite(v)
+    assert np.isnan(v[90:110]).all()
+    assert np.allclose(v[good], 3.0, atol=0.3)
+
+
+def test_unwrap_handles_180_crossing():
+    a = sp.wrap_deg(np.linspace(150, 210, 50))  # crosses +180 -> -180
+    assert np.allclose(np.diff(sp.unwrap_deg(a)), 60 / 49)
+
+
+# --------------------------------------------------------------------------- #
+# Synthetic swing
+# --------------------------------------------------------------------------- #
+
+HIP_OMEGA = 400.0       # deg/s, peak of a smooth (Gaussian) rotation-rate profile
+HIP_PEAK_T, HIP_SIGMA = 1.16, 0.06  # trunk peaks just before the hands
+SEP_DEG = 30.0          # shoulders lead hips by this much
+CONTACT_T = 1.2         # s
+PEAK_HAND_PX_S = 4000.0
+
+
+def _hip_omega(t):
+    return HIP_OMEGA * np.exp(-0.5 * ((t - HIP_PEAK_T) / HIP_SIGMA) ** 2)
+
+
+def _synthetic_track(lead="left") -> PoseTrack:
+    """A batter facing the camera: fixed legs, rotating trunk (world), hands with a speed peak."""
+    t = np.arange(N) / FPS
+    xy = np.zeros((N, 33, 2))
+    world = np.zeros((N, 33, 3))
+    cx, foot_y = 960.0, 1000.0
+    H = HEIGHT_PX
+    # Upright legs/trunk using the anthropometric fractions used by the calibration.
+    for side, dx in (("left", 120.0), ("right", -120.0)):
+        xy[:, L.side_index(side, "ankle")] = (cx + dx, foot_y - 0.039 * H)
+        xy[:, L.side_index(side, "knee")] = (cx + dx, foot_y - 0.285 * H)
+        xy[:, L.side_index(side, "hip")] = (cx + dx, foot_y - 0.530 * H)
+        xy[:, L.side_index(side, "shoulder")] = (cx + dx, foot_y - 0.818 * H)
+    xy[:, L.NOSE] = (cx, foot_y - 0.92 * H)
+    xy[:, [L.LEFT_EAR, L.RIGHT_EAR]] = xy[:, [L.NOSE]]
+
+    # Hands: move horizontally with a Gaussian speed profile peaking at CONTACT_T.
+    sigma = 0.05
+    speed = PEAK_HAND_PX_S * np.exp(-0.5 * ((t - CONTACT_T) / sigma) ** 2)
+    hx = cx + np.cumsum(speed) / FPS * (1 if lead == "left" else -1)
+    for w in (L.LEFT_WRIST, L.RIGHT_WRIST):
+        xy[:, w, 0], xy[:, w, 1] = hx, foot_y - 0.6 * H
+
+    # World: hips rotate with a bell-shaped rate profile; shoulders lead by SEP_DEG.
+    yaw = np.cumsum(_hip_omega(t)) / FPS
+    for name, (li, ri), half, off, y in (("hip", (L.LEFT_HIP, L.RIGHT_HIP), 0.15, 0.0, 0.0),
+                                          ("sh", (L.LEFT_SHOULDER, L.RIGHT_SHOULDER), 0.2, SEP_DEG, -0.5)):
+        a = np.radians(yaw + off)
+        right = np.stack([half * np.cos(a), np.full(N, y), half * np.sin(a)], axis=1)
+        world[:, ri], world[:, li] = right, -right * [1, -1, 1] + [0, 2 * y, 0]
+    # Ankles spread along x (left ankle at +x) and hands sweep toward the lead foot.
+    world[:, L.LEFT_ANKLE] = (0.35, 0.9, 0.0)
+    world[:, L.RIGHT_ANKLE] = (-0.35, 0.9, 0.0)
+    for w in (L.LEFT_WRIST, L.RIGHT_WRIST):
+        world[:, w, 0] = (hx - cx) / H * 1.8
+        world[:, w, 1] = -0.2
+    vis = np.ones((N, 33))
+    return PoseTrack(FPS, 1920, 1080, xy, world, vis, vis.copy(), np.ones(N, bool), np.ones(N, int))
+
+
+def test_body_height_from_segments():
+    track = _synthetic_track()
+    h, _ = estimate_body_height_px(track.image_xy)
+    assert h == pytest.approx(HEIGHT_PX, rel=0.01)
+    calib = build_calibration(track.image_xy, batter_height_m=1.80)
+    assert calib.meters_per_px == pytest.approx(1.80 / HEIGHT_PX, rel=0.01)
+    assert SEGMENT_CHAIN_FRACTION == pytest.approx(0.779)
+
+
+def test_kinematics_window_and_metrics():
+    track = _synthetic_track()
+    calib = build_calibration(track.image_xy, batter_height_m=1.80)
+    kin = compute_kinematics(track, "left", body_height_px=calib.body_height_px)
+
+    # The rotation-rate profile and the constant separation are recovered.
+    assert np.nanmax(np.abs(kin.hip_ang_vel - _hip_omega(kin.t))) < 0.03 * HIP_OMEGA  # cumsum adds a half-frame lag
+    assert np.allclose(kin.separation, SEP_DEG, atol=0.5)
+
+    window = detect_swing_window(kin, calib.body_height_px)
+    assert abs(window.contact / FPS - CONTACT_T) < 0.01
+    assert window.start < window.contact < window.end
+
+    m = summarize(kin, window, calib)
+    peak = m["hand_speed"]["hands_midpoint"]["peak"]
+    assert peak["px_s"] == pytest.approx(PEAK_HAND_PX_S, rel=0.03)
+    assert peak["m_s"] == pytest.approx(PEAK_HAND_PX_S * 1.80 / HEIGHT_PX, rel=0.04)
+    assert m["angular_velocity"]["hips"]["peak_deg_s"] == pytest.approx(HIP_OMEGA, rel=0.02)
+    assert m["angular_velocity"]["hips"]["peak_event"]["time_s"] == pytest.approx(HIP_PEAK_T, abs=0.005)
+    # Head never moves in the synthetic clip.
+    assert m["head_displacement"]["max_total"]["px"] == pytest.approx(0, abs=1e-6)
+    # Hands move horizontally: attack angle ~0.
+    assert abs(m["bat_path"]["hands"]["attack_angle_deg"]) < 1.0
+
+
+@pytest.mark.parametrize("lead", ["left", "right"])
+def test_lead_side_inference_from_swing_direction(lead):
+    track = _synthetic_track(lead)
+    kin = compute_kinematics(track, "left", body_height_px=HEIGHT_PX)
+    side, msg = infer_lead_side(kin)
+    assert side == lead, msg
+
+
+def test_occluded_frames_are_bridged_and_duplicates_ignored():
+    track = _synthetic_track()
+    # Short occlusion of the wrists, and a run of duplicated frames.
+    track.visibility[280:284, [L.LEFT_WRIST, L.RIGHT_WRIST]] = 0.1
+    track.duplicate = np.zeros(N, bool)
+    track.duplicate[200:203] = True
+    track.image_xy[200:203] = track.image_xy[199]  # what a repeated frame looks like
+    kin = compute_kinematics(track, "left", body_height_px=HEIGHT_PX)
+    assert np.isfinite(kin.hands_speed[280:284]).all()
+    # No artificial zero-speed dip at the duplicated frames.
+    assert kin.hands_speed[201] > 0.5 * kin.hands_speed[198]
+
+
+def test_follow_through_hand_burst_is_not_mistaken_for_contact():
+    """Hands whipping over the shoulder after contact (no trunk rotation) must not win."""
+    track = _synthetic_track()
+    t = np.arange(N) / FPS
+    burst = 1.3 * PEAK_HAND_PX_S * np.exp(-0.5 * ((t - 1.6) / 0.04) ** 2)  # faster, but trunk is still
+    for w in (L.LEFT_WRIST, L.RIGHT_WRIST):
+        track.image_xy[:, w, 1] -= np.cumsum(burst) / FPS
+    kin = compute_kinematics(track, "left", body_height_px=HEIGHT_PX)
+    window = detect_swing_window(kin, HEIGHT_PX)
+    assert abs(window.contact / FPS - CONTACT_T) < 0.02

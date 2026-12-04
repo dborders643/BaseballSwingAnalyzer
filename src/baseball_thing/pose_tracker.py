@@ -1,0 +1,323 @@
+"""Pose tracking with the MediaPipe Pose Landmarker (Tasks API).
+
+For each frame we store, for the *batter only*:
+  * image landmarks in pixels (x, y) - used for speeds/distances in the image plane,
+  * world landmarks in metres (x, y, z, hip-centred) - used for 3D rotation angles,
+  * per-landmark visibility and presence scores - used to reject occluded points.
+
+Frames with no detection hold NaN. Broadcast and practice footage often
+contains other people (catcher, umpire, coach), so the landmarker is asked
+for several poses and the batter is followed by spatial continuity.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+# Quiet MediaPipe / LiteRT C++ logging before the library is imported.
+os.environ.setdefault("GLOG_minloglevel", "2")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+
+import cv2  # noqa: E402
+import mediapipe as mp  # noqa: E402
+from mediapipe.tasks.python import BaseOptions  # noqa: E402
+from mediapipe.tasks.python import vision  # noqa: E402
+
+from . import landmarks as L  # noqa: E402
+from .errors import AnalysisError  # noqa: E402
+from .video_io import VideoInfo, iter_frames  # noqa: E402
+
+log = logging.getLogger(__name__)
+
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+             "pose_landmarker_{v}/float16/latest/pose_landmarker_{v}.task")
+MODEL_VARIANTS = ("lite", "full", "heavy")
+
+# Skeleton edges for drawing (pairs of landmark indices).
+POSE_CONNECTIONS = [(c.start, c.end) for c in vision.PoseLandmarksConnections.POSE_LANDMARKS]
+
+
+def ensure_model(variant: str, models_dir: str | Path) -> Path:
+    """Return the local path of a pose model, downloading it on first use."""
+    if variant not in MODEL_VARIANTS:
+        raise AnalysisError(f"Unknown model variant '{variant}'. Choose from {MODEL_VARIANTS}.")
+    models_dir = Path(models_dir)
+    path = models_dir / f"pose_landmarker_{variant}.task"
+    if path.exists() and path.stat().st_size > 0:
+        return path
+    models_dir.mkdir(parents=True, exist_ok=True)
+    url = MODEL_URL.format(v=variant)
+    log.info("Downloading MediaPipe pose model (%s) to %s", variant, path)
+    tmp = path.with_suffix(".part")
+    try:
+        urllib.request.urlretrieve(url, tmp)
+        tmp.replace(path)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise AnalysisError(f"Could not download the pose model from {url}: {exc}. "
+                            f"Download it manually to {path}.") from exc
+    return path
+
+
+@dataclass
+class PoseTrack:
+    """Per-frame landmarks for the tracked batter. N = number of frames."""
+
+    fps: float
+    width: int
+    height: int
+    image_xy: np.ndarray    # (N, 33, 2) pixels, NaN where no detection
+    world_xyz: np.ndarray   # (N, 33, 3) metres, hip-centred, NaN where no detection
+    visibility: np.ndarray  # (N, 33) 0..1 (likelihood landmark is visible / not occluded)
+    presence: np.ndarray    # (N, 33) 0..1 (likelihood landmark is in frame)
+    detected: np.ndarray    # (N,) bool - batter found in this frame
+    candidates: np.ndarray  # (N,) int - number of people the model found
+    duplicate: np.ndarray | None = None  # (N,) bool - frame repeats the previous one (see below)
+
+    def __post_init__(self):
+        if self.duplicate is None:
+            self.duplicate = np.zeros(len(self.detected), dtype=bool)
+
+    @property
+    def n_frames(self) -> int:
+        return len(self.detected)
+
+    def confidence(self) -> np.ndarray:
+        """Combined per-landmark confidence (min of visibility and presence)."""
+        return np.minimum(self.visibility, self.presence)
+
+    def masked_image_xy(self, threshold: float) -> np.ndarray:
+        """Image landmarks with low-confidence / occluded points replaced by NaN."""
+        xy = self.image_xy.copy()
+        xy[self.confidence() < threshold] = np.nan
+        return xy
+
+    def masked_world_xyz(self, threshold: float) -> np.ndarray:
+        xyz = self.world_xyz.copy()
+        xyz[self.confidence() < threshold] = np.nan
+        return xyz
+
+    def quality_report(self, threshold: float) -> dict:
+        """Fraction of frames in which each key landmark was confidently tracked."""
+        conf = self.confidence()
+        n = max(self.n_frames, 1)
+        dup_rate = float(self.duplicate.mean()) if n else 0.0
+        return {
+            "frames": int(self.n_frames),
+            "detection_rate": round(float(self.detected.mean()) if n else 0.0, 3),
+            "multi_person_frames": int((self.candidates > 1).sum()),
+            "duplicate_frames": int(self.duplicate.sum()),
+            "effective_fps": round(self.fps * (1 - dup_rate), 2),
+            "landmark_confident_rate": {
+                name: round(float((conf[:, idx] >= threshold).mean()), 3)
+                for name, idx in L.KEY_LANDMARKS.items()
+            },
+        }
+
+    # --- caching so re-analysis (new window, new calibration) skips tracking ---
+    def save(self, path: str | Path) -> None:
+        np.savez_compressed(path, fps=self.fps, width=self.width, height=self.height,
+                            image_xy=self.image_xy, world_xyz=self.world_xyz,
+                            visibility=self.visibility, presence=self.presence,
+                            detected=self.detected, candidates=self.candidates,
+                            duplicate=self.duplicate)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "PoseTrack":
+        d = np.load(path)
+        return cls(float(d["fps"]), int(d["width"]), int(d["height"]), d["image_xy"],
+                   d["world_xyz"], d["visibility"], d["presence"], d["detected"], d["candidates"],
+                   d["duplicate"] if "duplicate" in d.files else None)
+
+
+def _pose_center_and_height(pose) -> tuple[np.ndarray, float]:
+    """Hip-centre (normalised image coords) and vertical extent of one detected pose."""
+    pts = np.array([[lm.x, lm.y] for lm in pose])
+    center = pts[[L.LEFT_HIP, L.RIGHT_HIP]].mean(axis=0)
+    vis = np.array([lm.visibility or 0.0 for lm in pose])
+    good = pts[vis > 0.3] if (vis > 0.3).sum() >= 4 else pts
+    return center, float(good[:, 1].max() - good[:, 1].min())
+
+
+# A frame is a duplicate when the batter's region changed by less than this
+# (mean absolute grey-level difference, 0-255). Real movement, even slow, gives
+# several units; re-encoded copies give ~0-0.3.
+DUPLICATE_DIFF_THRESHOLD = 0.5
+
+
+class _DuplicateDetector:
+    """Flags frames that repeat the previous one.
+
+    Slow-motion replays, frame-rate-converted uploads and some screen recordings
+    repeat frames. A repeat looks like zero velocity followed by a double-size
+    jump, which wrecks derivatives. Repeated frames are later treated as gaps and
+    interpolated. Only the batter's bounding box is compared, so a still
+    stance in an otherwise busy scene is judged on the batter alone.
+    """
+
+    def __init__(self):
+        self.prev: np.ndarray | None = None
+
+    WORK_WIDTH = 480  # compare at reduced resolution; enough to see real motion, ignores fine noise
+
+    def is_duplicate(self, frame_bgr: np.ndarray, box: tuple[int, int, int, int] | None) -> bool:
+        h, w = frame_bgr.shape[:2]
+        f = self.WORK_WIDTH / w
+        grey = cv2.cvtColor(cv2.resize(frame_bgr, (self.WORK_WIDTH, max(1, int(h * f)))),
+                            cv2.COLOR_BGR2GRAY).astype(np.float32)
+        prev, self.prev = self.prev, grey
+        if prev is None:
+            return False
+        # Crop both frames with the same box so only the batter's region is compared.
+        if box:
+            x0, y0, x1, y1 = (int(v * f) for v in box)
+            a, b = grey[y0:y1, x0:x1], prev[y0:y1, x0:x1]
+            if a.size >= 64:
+                grey, prev = a, b
+        return float(np.abs(grey - prev).mean()) < DUPLICATE_DIFF_THRESHOLD
+
+
+def _bbox(xy: np.ndarray, width: int, height: int, pad: float = 0.25) -> tuple[int, int, int, int] | None:
+    good = xy[np.isfinite(xy).all(axis=1)]
+    if len(good) < 4:
+        return None
+    (x0, y0), (x1, y1) = good.min(axis=0), good.max(axis=0)
+    px, py = (x1 - x0) * pad + 10, (y1 - y0) * pad + 10
+    return int(max(0, x0 - px)), int(max(0, y0 - py)), int(min(width, x1 + px)), int(min(height, y1 + py))
+
+
+class _BatterSelector:
+    """Pick the batter among several detected people and keep following them.
+
+    Acquisition: the person nearest ``target_point`` if given, otherwise the
+    tallest person (the batter stands; the catcher crouches).
+    Following: the person whose hip-centre is nearest the last known position.
+    A detection that jumps further than ``max_jump`` is rejected; after
+    ``reacquire_after`` frames without a match the batter is re-acquired.
+    """
+
+    def __init__(self, fps: float, target_point: tuple[float, float] | None):
+        self.target = None if target_point is None else np.asarray(target_point, float)
+        self.last_center: np.ndarray | None = None
+        self.frames_lost = 0
+        self.reacquire_after = max(int(0.5 * fps), 3)
+        # Hip centre moves < ~3 m/s; allow generous slack in normalised units per frame.
+        self.max_jump = 0.12 + 1.5 / fps
+
+    def select(self, poses) -> int | None:
+        if not poses:
+            self._lost()
+            return None
+        info = [_pose_center_and_height(p) for p in poses]
+        if self.last_center is None or self.frames_lost >= self.reacquire_after:
+            if self.target is not None:
+                idx = int(np.argmin([np.linalg.norm(c - self.target) for c, _ in info]))
+            else:
+                idx = int(np.argmax([h for _, h in info]))
+        else:
+            dists = [np.linalg.norm(c - self.last_center) for c, _ in info]
+            idx = int(np.argmin(dists))
+            if dists[idx] > self.max_jump * (1 + self.frames_lost):
+                self._lost()
+                return None
+        self.last_center = info[idx][0]
+        self.frames_lost = 0
+        return idx
+
+    def _lost(self) -> None:
+        self.frames_lost += 1
+
+
+def track_video(
+    info: VideoInfo,
+    model_path: str | Path,
+    *,
+    num_poses: int = 3,
+    min_detection_confidence: float = 0.5,
+    min_presence_confidence: float = 0.5,
+    min_tracking_confidence: float = 0.5,
+    target_point: tuple[float, float] | None = None,
+    show_progress: bool = True,
+) -> PoseTrack:
+    """Run the Pose Landmarker over every frame of the video."""
+    options = vision.PoseLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(model_path)),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=num_poses,
+        min_pose_detection_confidence=min_detection_confidence,
+        min_pose_presence_confidence=min_presence_confidence,
+        min_tracking_confidence=min_tracking_confidence,
+    )
+    selector = _BatterSelector(info.fps, target_point)
+    dups = _DuplicateDetector()
+    last_box = None
+    rows_xy, rows_world, rows_vis, rows_pres, rows_det, rows_cand, rows_dup = [], [], [], [], [], [], []
+    nan_xy = np.full((L.NUM_LANDMARKS, 2), np.nan)
+    nan_world = np.full((L.NUM_LANDMARKS, 3), np.nan)
+    zeros = np.zeros(L.NUM_LANDMARKS)
+
+    total = max(info.frame_count, 1)
+    t0 = time.time()
+    last_ts = -1
+    with vision.PoseLandmarker.create_from_options(options) as landmarker:
+        for i, frame in iter_frames(info.path):
+            # VIDEO mode needs strictly increasing integer-millisecond timestamps.
+            ts = max(int(round(i * 1000.0 / info.fps)), last_ts + 1)
+            last_ts = ts
+            rows_dup.append(dups.is_duplicate(frame, last_box))
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            try:
+                result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts)
+                poses, worlds = result.pose_landmarks, result.pose_world_landmarks
+            except Exception as exc:  # a corrupt frame should not end the run
+                log.warning("Pose detection failed on frame %d: %s", i, exc)
+                poses, worlds = [], []
+
+            idx = selector.select(poses)
+            rows_cand.append(len(poses))
+            if idx is None:
+                rows_xy.append(nan_xy); rows_world.append(nan_world)
+                rows_vis.append(zeros); rows_pres.append(zeros); rows_det.append(False)
+            else:
+                pose, world = poses[idx], worlds[idx]
+                rows_xy.append(np.array([[lm.x * info.width, lm.y * info.height] for lm in pose]))
+                rows_world.append(np.array([[lm.x, lm.y, lm.z] for lm in world]))
+                rows_vis.append(np.array([lm.visibility or 0.0 for lm in pose]))
+                rows_pres.append(np.array([lm.presence or 0.0 for lm in pose]))
+                rows_det.append(True)
+                last_box = _bbox(rows_xy[-1], info.width, info.height)
+
+            if show_progress and (i % 30 == 0):
+                pct = min(100.0, 100.0 * (i + 1) / total)
+                rate = (i + 1) / max(time.time() - t0, 1e-6)
+                print(f"\r  tracking frame {i + 1}/{total} ({pct:5.1f}%, {rate:4.1f} fps)",
+                      end="", file=sys.stderr, flush=True)
+    if show_progress:
+        print(file=sys.stderr)
+
+    if not rows_det:
+        raise AnalysisError("No frames could be decoded from the video.")
+    track = PoseTrack(info.fps, info.width, info.height, np.stack(rows_xy), np.stack(rows_world),
+                      np.stack(rows_vis), np.stack(rows_pres), np.array(rows_det), np.array(rows_cand),
+                      np.array(rows_dup))
+    rate = track.detected.mean()
+    if rate == 0:
+        raise AnalysisError("No person was detected in any frame. Check that the batter is fully "
+                            "in frame and well lit, or lower --min-detection-confidence.")
+    if rate < 0.5:
+        log.warning("Batter detected in only %.0f%% of frames; metrics may be unreliable.", 100 * rate)
+    dup_rate = track.duplicate.mean()
+    if dup_rate > 0.1:
+        log.warning("%.0f%% of frames repeat the previous frame (slow-motion replay or frame-rate "
+                    "conversion?). Effective frame rate is ~%.1f fps; repeats are interpolated over. "
+                    "If this is slowed-down footage, pass the true capture rate with --fps.",
+                    100 * dup_rate, info.fps * (1 - dup_rate))
+    return track
