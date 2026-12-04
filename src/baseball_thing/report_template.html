@@ -168,6 +168,7 @@ footer { color: var(--ink-2); font-size: 12px; margin-top: 28px; }
 </div>
 
 <script id="report-data" type="application/json">/*__REPORT_DATA__*/null</script>
+<script id="video-data" type="text/plain">/*__VIDEO_BASE64__*/</script>
 <script>
 "use strict";
 const D = JSON.parse(document.getElementById("report-data").textContent);
@@ -334,9 +335,23 @@ function buildVideo() {
   const box = $("#videoBox");
   if (!D.video_file) { box.append(el("div", { class: "novideo" }, "No annotated video (the analysis was run with --no-video).")); return; }
   video = el("video", { controls: "", muted: "", playsinline: "", preload: "auto" });
-  video.src = encodeURI(D.video_file);
-  video.addEventListener("error", () => { box.replaceChildren(el("div", { class: "novideo" },
-    `Couldn't load ${D.video_file}. Keep this report in the same folder as the video.`)); video = null; });
+  const b64 = D.video_embedded ? document.getElementById("video-data").textContent.trim() : "";
+  if (b64) {
+    // Decode the embedded copy into a Blob URL; nothing outside this file is needed.
+    const bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    video.src = URL.createObjectURL(new Blob([bytes], { type: "video/mp4" }));
+  } else {
+    video.src = encodeURI(D.video_file);
+  }
+  video.addEventListener("error", () => {
+    const msg = el("div", { class: "novideo" });
+    msg.append(b64 ? "Your browser couldn't play the embedded video. "
+                   : `Couldn't load ${D.video_file}. It must be in the same folder as this report. `);
+    const a = el("a", { href: encodeURI(D.video_file) }, "Try opening the video file directly");
+    a.style.color = "var(--accent)"; msg.append(a, ".");
+    box.replaceChildren(msg); video = null;
+  });
   box.append(video);
   const bar = el("div", { class: "vbar" });
   const speeds = el("div", { class: "seg", role: "group", "aria-label": "Playback speed" });

@@ -206,4 +206,32 @@ def test_html_report_is_self_contained(tmp_path):
     assert payload["notes"] == ["x</script><script>alert(1)</script>"]
     assert payload["metrics"]["hand_speed"]["hands_midpoint"]["peak"]["px_s"] > 0
     assert "a&lt;b&gt;&amp;&quot;c.mp4</title>" in html  # title is escaped
-    assert html.count("</script>") == 2  # only the two real script tags close
+    assert html.count("</script>") == 3  # only the three real script tags close
+
+
+def _fake_pose(cx, cy, height, width=60.0, img=(1920, 1080)):
+    """A standing figure (normalised landmarks) centred at hip (cx, cy) px, or a flat 'ghost'."""
+    from types import SimpleNamespace
+    pts = np.zeros((33, 2))
+    pts[:, 0] = cx + np.linspace(-width / 2, width / 2, 33)
+    pts[:, 1] = cy + np.linspace(-0.55 * height, 0.45 * height, 33)
+    pts[[L.LEFT_HIP, L.RIGHT_HIP]] = [(cx - 15, cy), (cx + 15, cy)]
+    pts[[L.LEFT_SHOULDER, L.RIGHT_SHOULDER]] = [(cx - 25, cy - 0.29 * height), (cx + 25, cy - 0.29 * height)]
+    return [SimpleNamespace(x=x / img[0], y=y / img[1], visibility=0.9, presence=0.9) for x, y in pts]
+
+
+def test_selector_rejects_ghost_pose_and_far_jumps():
+    from baseball_thing.pose_tracker import _BatterSelector
+    sel = _BatterSelector(30.0, 1920, 1080, None)
+    for _ in range(10):  # the batter, standing still
+        choice = sel.choose([_fake_pose(1050, 600, 650)])
+        assert choice is not None
+        sel.commit(choice[1])
+    # A flat, wide "skeleton" smeared across the scene (what blur produced) is not the batter...
+    ghost = _fake_pose(900, 850, 150, width=1000)
+    assert sel.choose([ghost]) is None
+    # ...nor is a correctly shaped person far away (the umpire).
+    assert sel.choose([_fake_pose(300, 600, 640)]) is None
+    # The batter is still picked out when they appear alongside both.
+    choice = sel.choose([ghost, _fake_pose(300, 600, 640), _fake_pose(1060, 605, 640)])
+    assert choice is not None and choice[0] == 2

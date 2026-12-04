@@ -154,8 +154,12 @@ def infer_lead_side(kin, search=None) -> tuple[str, str]:
         # 1. swing direction
         foot_dir = np.nanmedian(_horizontal(w[stance, L.LEFT_ANKLE] - w[stance, L.RIGHT_ANKLE]), axis=0)
         hands = _horizontal(np.nanmean(w[:, [L.LEFT_WRIST, L.RIGHT_WRIST]], axis=1))
+        # Hand travel from ~0.2 s before contact to just after it, using the first and
+        # last frames with tracked wrists (blur often blanks the frames right at contact).
         b = max(lo, contact - int(round(0.2 * fps)))
-        sweep = hands[min(contact + 1, kin.n - 1)] - hands[b]
+        e = min(kin.n - 1, contact + max(2, int(round(0.05 * fps))))
+        valid = [i for i in range(b, e + 1) if np.isfinite(hands[i]).all()]
+        sweep = hands[valid[-1]] - hands[valid[0]] if len(valid) >= 2 else np.array([np.nan, np.nan])
         if np.isfinite(foot_dir).all() and np.isfinite(sweep).all() and np.linalg.norm(foot_dir) > 0.05:
             cos = float(np.dot(sweep, foot_dir) / (np.linalg.norm(sweep) * np.linalg.norm(foot_dir) + 1e-9))
             # Double weight: the most direct and view-independent cue.

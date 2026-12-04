@@ -3,12 +3,13 @@
 The page shows summary tiles (averages and peaks), the annotated video with
 frame stepping and slow-motion, interactive charts synced to the video, the
 kinematic sequence, the hand path, the full metrics table and data-quality
-notes. Everything is inlined (no internet needed); only the annotated video is
-referenced by relative path, so keep the report next to it.
+notes. Everything is inlined, including the annotated video (up to 150 MB), so the
+report is a single file that works offline and can be shared on its own.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 from importlib import resources
@@ -101,15 +102,35 @@ def build_payload(report: dict, rows: list[Row], kin, window, calib, video_file:
     }
 
 
+# Videos up to this size are embedded in the report (base64 adds a third). Larger ones
+# are linked by file name instead, so the report must stay next to the video.
+MAX_EMBED_BYTES = 150 * 1024 * 1024
+
+
 def write_html_report(report: dict, rows: list[Row], kin, window, calib, out_path: str | Path,
                       video_file: str | None, units: str = "imperial") -> Path:
+    """Write the report. ``video_file`` is the annotated video's name, in the same folder as ``out_path``.
+
+    The video is embedded in the page so the report is one self-contained file. A
+    separate file is unreliable: browsers on Windows read WSL files over a network
+    path, a copied or moved report loses it, and re-running rewrites it under an open page.
+    """
+    out_path = Path(out_path)
+    video_b64 = ""
+    embedded = False
+    if video_file:
+        vpath = out_path.parent / video_file
+        if vpath.exists() and vpath.stat().st_size <= MAX_EMBED_BYTES:
+            video_b64 = base64.b64encode(vpath.read_bytes()).decode("ascii")
+            embedded = True
     payload = build_payload(report, rows, kin, window, calib, video_file, units)
+    payload["video_embedded"] = embedded
     data = json.dumps(payload, allow_nan=False, separators=(",", ":"))
     data = data.replace("</", "<\\/")  # never let data close the <script> element
     template = resources.files(__package__).joinpath("report_template.html").read_text(encoding="utf-8")
     html = template.replace("/*__REPORT_DATA__*/null", data, 1)
     html = html.replace("__TITLE__", _html_escape(payload["title"]), 1)
-    out_path = Path(out_path)
+    html = html.replace("/*__VIDEO_BASE64__*/", video_b64, 1)  # base64 alphabet can't close a <script>
     out_path.write_text(html, encoding="utf-8")
     return out_path
 

@@ -17,6 +17,7 @@ import os
 import sys
 import time
 import urllib.request
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -138,15 +139,6 @@ class PoseTrack:
                    d["duplicate"] if "duplicate" in d.files else None)
 
 
-def _pose_center_and_height(pose) -> tuple[np.ndarray, float]:
-    """Hip-centre (normalised image coords) and vertical extent of one detected pose."""
-    pts = np.array([[lm.x, lm.y] for lm in pose])
-    center = pts[[L.LEFT_HIP, L.RIGHT_HIP]].mean(axis=0)
-    vis = np.array([lm.visibility or 0.0 for lm in pose])
-    good = pts[vis > 0.3] if (vis > 0.3).sum() >= 4 else pts
-    return center, float(good[:, 1].max() - good[:, 1].min())
-
-
 # A frame is a duplicate when the batter's region changed by less than this
 # (mean absolute grey-level difference, 0-255). Real movement, even slow, gives
 # several units; re-encoded copies give ~0-0.3.
@@ -194,46 +186,129 @@ def _bbox(xy: np.ndarray, width: int, height: int, pad: float = 0.25) -> tuple[i
     return int(max(0, x0 - px)), int(max(0, y0 - py)), int(min(width, x1 + px)), int(min(height, y1 + py))
 
 
+@dataclass
+class _PoseShape:
+    center: np.ndarray  # hip centre, px
+    height: float       # vertical extent of confident landmarks, px
+    torso: float        # mid-hip to mid-shoulder, px
+
+
+def _describe(pose, width: int, height: int) -> _PoseShape:
+    pts = np.array([[lm.x * width, lm.y * height] for lm in pose])
+    vis = np.array([lm.visibility or 0.0 for lm in pose])
+    good = pts[vis > 0.5] if (vis > 0.5).sum() >= 4 else pts
+    hip = pts[[L.LEFT_HIP, L.RIGHT_HIP]].mean(axis=0)
+    sh = pts[[L.LEFT_SHOULDER, L.RIGHT_SHOULDER]].mean(axis=0)
+    return _PoseShape(hip, float(np.ptp(good[:, 1])), float(np.linalg.norm(sh - hip)))
+
+
 class _BatterSelector:
-    """Pick the batter among several detected people and keep following them.
+    """Pick the batter among the detected people and keep following them.
 
     Acquisition: the person nearest ``target_point`` if given, otherwise the
     tallest person (the batter stands; the catcher crouches).
-    Following: the person whose hip-centre is nearest the last known position.
-    A detection that jumps further than ``max_jump`` is rejected; after
-    ``reacquire_after`` frames without a match the batter is re-acquired.
+
+    Following: a detection is only accepted as the batter if it
+      * is the batter's size and shape: torso length and standing extent within
+        a range of the batter's recent median. This rejects the "ghost" poses the
+        model sometimes returns when the real batter is motion-blurred, for example
+        a flat skeleton smeared between the catcher and the batter's feet;
+      * is close to where the batter was. The hip centre may move at most
+        ~0.1 body heights plus 1.5 body heights/s since the last accepted frame.
+    Distances are in body heights, so the rules hold at any zoom or resolution.
+    After ``reacquire_after`` frames with no acceptable match (e.g. a camera
+    cut), the batter is acquired afresh.
     """
 
-    def __init__(self, fps: float, target_point: tuple[float, float] | None):
-        self.target = None if target_point is None else np.asarray(target_point, float)
-        self.last_center: np.ndarray | None = None
+    TORSO_RANGE = (0.6, 1.6)
+    MIN_HEIGHT_RATIO = 0.55
+
+    def __init__(self, fps: float, width: int, height: int, target_point: tuple[float, float] | None):
+        self.fps, self.width, self.height = fps, width, height
+        self.target = None if target_point is None else np.asarray(target_point, float) * [width, height]
+        self.last: _PoseShape | None = None
         self.frames_lost = 0
         self.reacquire_after = max(int(0.5 * fps), 3)
-        # Hip centre moves < ~3 m/s; allow generous slack in normalised units per frame.
-        self.max_jump = 0.12 + 1.5 / fps
+        self.heights: deque[float] = deque(maxlen=max(int(fps), 10))
+        self.torsos: deque[float] = deque(maxlen=max(int(fps), 10))
+        self.rejected = 0
 
-    def select(self, poses) -> int | None:
+    def _plausible(self, d: _PoseShape) -> bool:
+        if len(self.heights) < 3:
+            return True
+        ref_h, ref_t = float(np.median(self.heights)), float(np.median(self.torsos))
+        return (self.TORSO_RANGE[0] * ref_t <= d.torso <= self.TORSO_RANGE[1] * ref_t
+                and d.height >= self.MIN_HEIGHT_RATIO * ref_h)
+
+    def choose(self, poses) -> tuple[int, _PoseShape] | None:
+        """Index (and shape) of the batter among ``poses``, or None. Does not change state."""
         if not poses:
-            self._lost()
             return None
-        info = [_pose_center_and_height(p) for p in poses]
-        if self.last_center is None or self.frames_lost >= self.reacquire_after:
+        shapes = [_describe(p, self.width, self.height) for p in poses]
+        ok = [k for k, d in enumerate(shapes) if self._plausible(d)]
+        if not ok:
+            return None
+        if self.last is None:
             if self.target is not None:
-                idx = int(np.argmin([np.linalg.norm(c - self.target) for c, _ in info]))
+                idx = min(ok, key=lambda k: np.linalg.norm(shapes[k].center - self.target))
             else:
-                idx = int(np.argmax([h for _, h in info]))
-        else:
-            dists = [np.linalg.norm(c - self.last_center) for c, _ in info]
-            idx = int(np.argmin(dists))
-            if dists[idx] > self.max_jump * (1 + self.frames_lost):
-                self._lost()
-                return None
-        self.last_center = info[idx][0]
-        self.frames_lost = 0
-        return idx
+                idx = max(ok, key=lambda k: shapes[k].height)
+            return idx, shapes[idx]
+        idx = min(ok, key=lambda k: np.linalg.norm(shapes[k].center - self.last.center))
+        body = float(np.median(self.heights)) if self.heights else shapes[idx].height
+        allowed = body * (0.1 + 1.5 * (1 + self.frames_lost) / self.fps)
+        if np.linalg.norm(shapes[idx].center - self.last.center) > allowed:
+            return None
+        return idx, shapes[idx]
 
-    def _lost(self) -> None:
+    def commit(self, shape: _PoseShape) -> None:
+        """Record that ``shape`` was accepted as the batter in this frame."""
+        self.last, self.frames_lost = shape, 0
+        self.heights.append(shape.height)
+        self.torsos.append(shape.torso)
+
+    def miss(self, had_candidates: bool) -> None:
+        """Record a frame with no acceptable batter."""
+        self.rejected += int(had_candidates)
         self.frames_lost += 1
+        if self.last is not None and self.frames_lost >= self.reacquire_after:
+            self.last = None  # lost for too long (camera cut?): start over
+            self.heights.clear()
+            self.torsos.clear()
+
+
+# Left/right landmark pairs of the lower body, swapped together when the model
+# mixes up which leg is which.
+_LEG_PAIRS = [(L.LEFT_KNEE, L.RIGHT_KNEE), (L.LEFT_ANKLE, L.RIGHT_ANKLE),
+              (L.LEFT_HEEL, L.RIGHT_HEEL), (31, 32)]  # 31/32 = foot index (toes)
+
+
+def fix_leg_swaps(track: "PoseTrack") -> int:
+    """Undo frames where the model labels the left leg as the right and vice versa.
+
+    A swap shows up as both knees and ankles each sitting where the *other* side
+    was in the previous frame. Batters' legs never cross, so whenever the swapped
+    labelling fits the previous frame much better, the labels are swapped back
+    (image, world, visibility and presence together). Returns the number of fixes.
+    """
+    fixes, prev = 0, None
+    li = [a for a, _ in _LEG_PAIRS[:2]]
+    ri = [b for _, b in _LEG_PAIRS[:2]]
+    for i in range(track.n_frames):
+        if not track.detected[i]:
+            continue
+        xy = track.image_xy[i]
+        if prev is not None:
+            p = track.image_xy[prev]
+            same = np.linalg.norm(xy[li] - p[li], axis=1).sum() + np.linalg.norm(xy[ri] - p[ri], axis=1).sum()
+            swap = np.linalg.norm(xy[li] - p[ri], axis=1).sum() + np.linalg.norm(xy[ri] - p[li], axis=1).sum()
+            if swap < 0.5 * same:
+                for a, b in _LEG_PAIRS:
+                    for arr in (track.image_xy, track.world_xyz, track.visibility, track.presence):
+                        arr[i, [a, b]] = arr[i, [b, a]]
+                fixes += 1
+        prev = i
+    return fixes
 
 
 def track_video(
@@ -256,7 +331,7 @@ def track_video(
         min_pose_presence_confidence=min_presence_confidence,
         min_tracking_confidence=min_tracking_confidence,
     )
-    selector = _BatterSelector(info.fps, target_point)
+    selector = _BatterSelector(info.fps, info.width, info.height, target_point)
     dups = _DuplicateDetector()
     last_box = None
     rows_xy, rows_world, rows_vis, rows_pres, rows_det, rows_cand, rows_dup = [], [], [], [], [], [], []
@@ -267,22 +342,51 @@ def track_video(
     total = max(info.frame_count, 1)
     t0 = time.time()
     last_ts = -1
-    with vision.PoseLandmarker.create_from_options(options) as landmarker:
+    redetect_options = vision.PoseLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(model_path)),
+        running_mode=vision.RunningMode.IMAGE,
+        num_poses=num_poses,
+        min_pose_detection_confidence=min_detection_confidence,
+        min_pose_presence_confidence=min_presence_confidence,
+    )
+    redetected = 0
+    with vision.PoseLandmarker.create_from_options(options) as landmarker, \
+            vision.PoseLandmarker.create_from_options(redetect_options) as redetector:
         for i, frame in iter_frames(info.path):
             # VIDEO mode needs strictly increasing integer-millisecond timestamps.
             ts = max(int(round(i * 1000.0 / info.fps)), last_ts + 1)
             last_ts = ts
             rows_dup.append(dups.is_duplicate(frame, last_box))
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             try:
-                result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts)
+                result = landmarker.detect_for_video(image, ts)
                 poses, worlds = result.pose_landmarks, result.pose_world_landmarks
             except Exception as exc:  # a corrupt frame should not end the run
                 log.warning("Pose detection failed on frame %d: %s", i, exc)
                 poses, worlds = [], []
 
-            idx = selector.select(poses)
+            choice = selector.choose(poses)
+            had_candidates = bool(poses)
+            if choice is None:
+                # VIDEO mode follows the region where it last saw a person, so once it
+                # latches onto something else (a ghost, the catcher) it stops looking for
+                # the batter. Retry the frame with a fresh full-frame detection.
+                try:
+                    fresh = redetector.detect(image)
+                    choice = selector.choose(fresh.pose_landmarks)
+                    if choice is not None:
+                        poses, worlds = fresh.pose_landmarks, fresh.pose_world_landmarks
+                        redetected += 1
+                    had_candidates = had_candidates or bool(fresh.pose_landmarks)
+                except Exception as exc:
+                    log.warning("Re-detection failed on frame %d: %s", i, exc)
             rows_cand.append(len(poses))
+            if choice is None:
+                selector.miss(had_candidates)
+            else:
+                selector.commit(choice[1])
+            idx = None if choice is None else choice[0]
             if idx is None:
                 rows_xy.append(nan_xy); rows_world.append(nan_world)
                 rows_vis.append(zeros); rows_pres.append(zeros); rows_det.append(False)
@@ -308,6 +412,13 @@ def track_video(
     track = PoseTrack(info.fps, info.width, info.height, np.stack(rows_xy), np.stack(rows_world),
                       np.stack(rows_vis), np.stack(rows_pres), np.array(rows_det), np.array(rows_cand),
                       np.array(rows_dup))
+    if redetected:
+        log.info("Recovered the batter in %d frame(s) by re-detecting from scratch.", redetected)
+    if selector.rejected:
+        log.info("Rejected %d implausible or out-of-place detection(s) (not the batter).", selector.rejected)
+    swaps = fix_leg_swaps(track)
+    if swaps:
+        log.info("Corrected left/right leg labels in %d frame(s).", swaps)
     rate = track.detected.mean()
     if rate == 0:
         raise AnalysisError("No person was detected in any frame. Check that the batter is fully "
